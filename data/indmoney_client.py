@@ -32,6 +32,9 @@ MAX_WINDOW = {
     "1month": timedelta(days=365),
 }
 MAX_LIVE_SCRIPS = 5
+# Index scrip codes: NIDX_ / BIDX_ + SECURITY_ID (NSE_ / BSE_ are cash-market stocks; for indices INDmoney
+# stopped answering them around 19 Nov 2026 with DATA_NOT_AVAILABLE / QUOTE_NOT_AVAILABLE).
+INDEX_PREFIX = {"NSE": "NIDX", "BSE": "BIDX"}
 MAX_EXPIRED_SYMBOLS = 50
 
 
@@ -210,7 +213,7 @@ class IndMoneyClient:
         match = df[(df.iloc[:, 0] == exchange) & (df.iloc[:, 1].str.upper() == index_name.upper())]
         if match.empty:
             raise IndMoneyError(f"Index '{index_name}' on {exchange} not found in instrument master")
-        return f"{exchange}_{match.iloc[0, 2]}"
+        return f"{INDEX_PREFIX[exchange]}_{match.iloc[0, 2]}"
 
     def expired_expiries(self, underlying: str, segment: str, expiry_from: date, expiry_to: date) -> list[date]:
         """Past expiries, max 1 year span per call."""

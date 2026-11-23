@@ -16,6 +16,7 @@ import pandas as pd
 from core.config import ROOT
 
 CACHE_DIR = ROOT / "data" / "cache"
+OLD_INDEX_PREFIX = {"NSE": "NIDX", "BSE": "BIDX"}  # cached index codes from before INDmoney's NIDX_/BIDX_
 
 
 class DataStore:
@@ -74,7 +75,11 @@ class DataStore:
 
     def get_index_code(self, underlying: str) -> str | None:
         path = self._codes_path()
-        return json.loads(path.read_text()).get(underlying) if path.exists() else None
+        code = json.loads(path.read_text()).get(underlying) if path.exists() else None
+        if code and code.split("_", 1)[0] in OLD_INDEX_PREFIX:  # cached before INDmoney's NIDX_/BIDX_ codes
+            code = f"{OLD_INDEX_PREFIX[code.split('_', 1)[0]]}_{code.split('_', 1)[1]}"
+            self.set_index_code(underlying, code)
+        return code
 
     def set_index_code(self, underlying: str, code: str) -> None:
         path = self._codes_path()

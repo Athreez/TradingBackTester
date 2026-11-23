@@ -23,7 +23,7 @@ class FakeClient:
         })
 
     def index_scrip_code(self, index_name, exchange):
-        return {"NIFTY 50": "NSE_40000001", "INDIA VIX": "NSE_40000107"}[index_name.upper()]
+        return {"NIFTY 50": "NIDX_40000001", "INDIA VIX": "NIDX_40000107"}[index_name.upper()]
 
     def historical(self, codes, interval, start, end):
         self.requested.append(codes)
@@ -36,7 +36,7 @@ def make_feed(tmp_path, cached_codes: bool = True):
     store = MemoryStore()
     store.root = tmp_path
     if cached_codes:
-        for name, code in (("NIFTY", "NSE_40000001"), ("INDIAVIX", "NSE_40000107")):
+        for name, code in (("NIFTY", "NIDX_40000001"), ("INDIAVIX", "NIDX_40000107")):
             store.set_index_code(name, code)
     client = FakeClient()
     feed = LiveFeed(client, store, ["NIFTY"])
@@ -66,14 +66,14 @@ def test_option_candles_are_fetched_once_on_first_access(tmp_path):
 
 def test_missing_index_codes_are_resolved_and_cached(tmp_path):
     feed, store, _ = make_feed(tmp_path, cached_codes=False)
-    assert store.get_index_code("NIFTY") == "NSE_40000001"
-    assert store.get_index_code("INDIAVIX") == "NSE_40000107"
-    assert feed._code_to_key["NSE_40000001"] == ("NSE", "NIFTY")
+    assert store.get_index_code("NIFTY") == "NIDX_40000001"
+    assert store.get_index_code("INDIAVIX") == "NIDX_40000107"
+    assert feed._code_to_key["NIDX_40000001"] == ("NSE", "NIFTY")
 
 
 def test_previous_sessions_are_loaded_but_never_replayed_as_bars(tmp_path):
     feed, store, client = make_feed(tmp_path)
-    assert any("NSE_40000001" in r for r in client.requested)  # index history fetched at startup
+    assert any("NIDX_40000001" in r for r in client.requested)  # index history fetched at startup
     idx = pd.DatetimeIndex([pd.Timestamp("2026-11-02 15:29"), pd.Timestamp("2026-11-03 09:15"),
                             pd.Timestamp("2026-11-03 09:16")], name="ts")
     store.save_candles("1minute", "NSE", "NIFTY", pd.DataFrame(
@@ -113,7 +113,7 @@ class NoIndexClient:
             "SECURITY_ID": [int(self.code[f"NIFTY26NOV23{int(k)}{t}"][4:]) for k, t in self.rows]})
 
     def index_scrip_code(self, index_name, exchange):
-        return {"NIFTY 50": "NSE_40000001", "INDIA VIX": "NSE_40000107"}[index_name.upper()]
+        return {"NIFTY 50": "NIDX_40000001", "INDIA VIX": "NIDX_40000107"}[index_name.upper()]
 
     def _key(self, code):
         sym = next(s for s, c in self.code.items() if c == code)
@@ -122,8 +122,8 @@ class NoIndexClient:
     def historical(self, codes, interval, start, end):
         out = {}
         for c in codes:
-            if c.startswith("NSE_4"):
-                if self.index_candles and c == "NSE_40000001":
+            if c.startswith("NIDX_4"):
+                if self.index_candles and c == "NIDX_40000001":
                     out[c] = pd.DataFrame({"open": 25640.0, "high": 25640.0, "low": 25640.0, "close": 25640.0,
                                            "volume": 0.0}, index=MINUTES)
                 continue  # DATA_NOT_AVAILABLE
@@ -148,7 +148,7 @@ class FakeNse:
 def no_index_feed(tmp_path, nse=None, index_candles=False):
     store = MemoryStore()
     store.root = tmp_path
-    for name, code in (("NIFTY", "NSE_40000001"), ("INDIAVIX", "NSE_40000107")):
+    for name, code in (("NIFTY", "NIDX_40000001"), ("INDIAVIX", "NIDX_40000107")):
         store.set_index_code(name, code)
     client = NoIndexClient(index_candles)
     feed = LiveFeed(client, store, ["NIFTY"], nse=nse)
@@ -214,3 +214,23 @@ def test_failed_nse_reads_are_retried_a_few_times_then_dropped(tmp_path):
         feed.poll([], datetime(2026, 11, 23, 9, 15), datetime(2026, 11, 23, 9, m, 5))
     assert nse.asked.count("INDIA VIX") == 3 and nse.asked.count("NIFTY 50") == 3
     assert any("No India VIX" in n for n in feed.take_notices())
+
+
+def test_old_cached_index_codes_are_upgraded(tmp_path):
+    """index_codes.json written before INDmoney moved indices to NIDX_/BIDX_ codes."""
+    store = MemoryStore()
+    store.root = tmp_path
+    store.set_index_code("NIFTY", "NSE_40000001")
+    store.set_index_code("SENSEX", "BSE_40000006")
+    assert store.get_index_code("NIFTY") == "NIDX_40000001"
+    assert store.get_index_code("SENSEX") == "BIDX_40000006"
+    assert '"NIDX_40000001"' in (tmp_path / "index_codes.json").read_text()  # rewritten once
+
+
+def test_index_scrip_code_uses_index_prefixes():
+    from data.indmoney_client import IndMoneyClient
+    c = IndMoneyClient.__new__(IndMoneyClient)
+    c.instruments = lambda source: pd.DataFrame({"EXCH": ["NSE", "BSE"], "SEGMENT": ["NIFTY 50", "SENSEX"],
+                                                 "SECURITY_ID": [40000001, 40000006]})
+    assert c.index_scrip_code("NIFTY 50", "NSE") == "NIDX_40000001"
+    assert c.index_scrip_code("SENSEX", "BSE") == "BIDX_40000006"

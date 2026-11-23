@@ -56,8 +56,11 @@ SL-M stops trigger on candle highs. Output goes to `paper_trader/logs/`
 every bar, so a restart resumes open positions and stop-losses instead of
 re-entering; only one bot can run at a time.
 
-**When INDmoney has no index data** (from ~19 Nov 2026 it returned DATA_NOT_AVAILABLE for NIFTY, SENSEX
-and India VIX while options kept working), the feed fills each missing minute in this order: INDmoney,
+**Index codes** are `NIDX_` / `BIDX_` + SECURITY_ID (NIFTY 50 `NIDX_40000001`, SENSEX `BIDX_40000006`,
+India VIX `NIDX_40000107`); the old `NSE_` / `BSE_` index codes stopped working around 19 Nov 2026 and
+cached ones are upgraded automatically.
+
+**When INDmoney has no index data** (as when those codes changed), the feed fills each missing minute in this order: INDmoney,
 then NSE's public value (NIFTY 50 and India VIX only, read once a day per index so NSE never throttles us),
 then the level implied by the nearest expiry's near-the-money CE/PE pair (K + CE - PE; always the source for
 SENSEX). Telegram says which fallback is on. With no India VIX at all, the strategy trades with

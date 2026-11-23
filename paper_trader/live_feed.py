@@ -5,8 +5,9 @@ instrument master, and candles are appended as each minute completes. Wrapping
 it in HistoricalMarketData means the strategy sees exactly what it sees in a
 backtest (no look-ahead, fills on the next bar's open).
 
-Fallbacks when INDmoney has no index data (it returned DATA_NOT_AVAILABLE for every index from ~19 Nov
-2026 while options kept working). A minute INDmoney doesn't deliver is filled, in this order, with:
+Fallbacks when INDmoney has no index data (as when it moved indices to NIDX_/BIDX_ codes around 19 Nov
+2026 and the old NSE_/BSE_ ones returned DATA_NOT_AVAILABLE while options kept working). A minute
+INDmoney doesn't deliver is filled, in this order, with:
   1. NSE's value (`nse`: NIFTY 50 and India VIX; SENSEX is a BSE index, not on NSE), read ONCE a day per
      index (at most NSE_TRIES attempts, NSE_RETRY apart), so NSE never sees enough requests to throttle us.
      One reading covers the strategy: VIX is read once, from ~09:18, ahead of the 09:22 entry;

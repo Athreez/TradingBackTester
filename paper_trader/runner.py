@@ -266,7 +266,7 @@ class PaperBot:
 
         store = MemoryStore()
         from data.nse import NseIndices
-        # INDmoney first; NSE (NIFTY 50, India VIX), then option-implied levels when INDmoney has no index data.
+        # INDmoney first; if it has no index data: NSE (NIFTY 50, India VIX), then option-implied levels.
         feed = LiveFeed(self.client, store, self.underlyings, interval=self.interval, nse=NseIndices())
         while True:  # usually the network (e.g. switching Wi-Fi): keep retrying until it's back
             try:
