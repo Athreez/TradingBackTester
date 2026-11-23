@@ -40,6 +40,7 @@ params:
   vix_regimes:
     - {vix_below: 11, stop_loss_pct: 40}
     - {vix_above: 14, stop_loss_pct: 30}
+  vix_unavailable_stop_loss_pct: 30  # no India VIX at entry (INDmoney and NSE both down): trade with this stop
   stop_loss_pct: 30          # only used if vix_regimes is emptied
   vix_min: null
   vix_max: null

@@ -12,6 +12,7 @@ DAY = "2025-09-08"  # Monday -> NIFTY
 EXPIRY = date(2025, 9, 9)
 # Fixed 50% SL-M, +/-400 hedges, no VIX gating or hedge liquidity check, so these tests don't depend on config.yaml defaults.
 BASE = {"vix_regimes": [], "stop_loss_pct": 50, "skip_expiry_day": False, "vix_min": None, "vix_max": None,
+        "vix_unavailable_stop_loss_pct": None,
         "hedge_liquidity": {"min_lots": 0}, "stop_order": {"type": "market"},
         "schedule": {"NIFTY": {"hedge_distance": 400, "lots": 1}, "SENSEX": {"hedge_distance": 1300, "lots": 1}}}
 SYMS = {
@@ -250,3 +251,13 @@ def test_vix_rule_only_on_listed_days(store, vix_days, traded):
     result = run_backtest("vix_iron_fly", date(2025, 9, 8), date(2025, 9, 8), store=store,
                           overrides={**BASE, "vix_min": 10, "vix_rule_days": vix_days})
     assert bool(result.fills) is traded
+
+
+def test_no_vix_trades_with_the_fallback_stop(store):
+    """No India VIX at all (INDmoney and NSE down): trade anyway, with vix_unavailable_stop_loss_pct."""
+    result = run_backtest("vix_iron_fly", date(2025, 9, 8), date(2025, 9, 8), store=store,
+                          overrides={**BASE, "vix_min": 10, "vix_unavailable_stop_loss_pct": 30,
+                                     "on_stop_loss": "exit_side"})
+    fills = {(f.tag, f.instrument.symbol): f for f in result.fills}
+    short_ce = fills[("short:CE", "NIFTY25SEP0924000CE")].price
+    assert fills[("sl:CE", "NIFTY25SEP0924000CE")].price == pytest.approx(round(short_ce * 1.3, 2) * 1.0005)

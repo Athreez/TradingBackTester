@@ -178,6 +178,17 @@ class IndMoneyClient:
     def cancel_smart_order(self, order_id: str, segment: str = "DERIVATIVE") -> dict:
         return self._send("POST", "/smart/order/cancel", {"order_id": order_id, "segment": segment}).get("data") or {}
 
+    def ltp(self, scrip_codes: list[str], batch: int = 100) -> dict[str, float]:
+        """Last traded price per scrip code (codes INDmoney has no quote for are left out)."""
+        out: dict[str, float] = {}
+        for i in range(0, len(scrip_codes), batch):
+            data = self._json("/market/quotes/ltp", {"scrip-codes": ",".join(scrip_codes[i:i + batch])}) or {}
+            for code, q in data.items():
+                price = (q or {}).get("live_price")
+                if price:
+                    out[code] = float(price)
+        return out
+
     def market_depth(self, scrip_codes: list[str]) -> dict[str, dict]:
         """5-level order book per scrip code (e.g. NFO_51011): {code: {"market_depth": {"depth": [...]}}}."""
         return self._json("/market/quotes/mkt", {"scrip-codes": ",".join(scrip_codes)}) or {}

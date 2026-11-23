@@ -75,6 +75,9 @@ class VixIronFly(Strategy):
         # days the trade goes ahead whatever VIX is. null = every day.
         vix_days = params.get("vix_rule_days")
         self.vix_days = None if vix_days is None else {int(d) for d in vix_days}
+        # Stop-loss % when no India VIX is available at entry (INDmoney and NSE both down); null = no trade.
+        missing = params.get("vix_unavailable_stop_loss_pct")
+        self.vix_missing_sl = None if missing is None else float(missing)
         self._day: date | None = None
 
     def _pick_underlying(self, ctx: Context, today: date) -> tuple[str, dict] | None:
@@ -216,16 +219,19 @@ class VixIronFly(Strategy):
         if (self.vix_min is not None or self.vix_max is not None or self.vix_regimes) and (
                 self.vix_days is None or dte in self.vix_days):
             vix = self.day_vix = ctx.data.index_value("INDIAVIX")
-            if vix is None:
+            if vix is None and self.vix_missing_sl is None:
                 log.warning("%s: no India VIX data, skipping day", self._day)
                 self.note = "no India VIX data, no trade"
                 return
-            if (self.vix_min is not None and vix < self.vix_min) or (self.vix_max is not None and vix > self.vix_max):
+            if vix is None:  # neither INDmoney nor NSE had it: trade with the fixed no-VIX stop
+                log.warning("%s: no India VIX data, trading with a %.0f%% stop-loss", self._day, self.vix_missing_sl)
+                self.day_sl_pct = self.vix_missing_sl / 100
+            elif (self.vix_min is not None and vix < self.vix_min) or (self.vix_max is not None and vix > self.vix_max):
                 log.info("%s %s: VIX %.2f outside [%s, %s], no trade", self._day, underlying, vix,
                          self.vix_min, self.vix_max)
                 self.note = f"VIX {vix:.2f} outside [{self.vix_min}, {self.vix_max}], no trade"
                 return
-            if self.vix_regimes:
+            elif self.vix_regimes:
                 regime = next((r for r in self.vix_regimes if _matches(r, vix)), None)
                 if regime is None:
                     log.info("%s %s: VIX %.2f matches no regime, no trade", self._day, underlying, vix)

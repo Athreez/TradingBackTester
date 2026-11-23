@@ -265,7 +265,9 @@ class PaperBot:
         log.info("=== %s: preparing session", today)
 
         store = MemoryStore()
-        feed = LiveFeed(self.client, store, self.underlyings, interval=self.interval)
+        from data.nse import NseIndices
+        # INDmoney first; NSE (NIFTY 50, India VIX), then option-implied levels when INDmoney has no index data.
+        feed = LiveFeed(self.client, store, self.underlyings, interval=self.interval, nse=NseIndices())
         while True:  # usually the network (e.g. switching Wi-Fi): keep retrying until it's back
             try:
                 feed.load_contracts(today)
@@ -314,6 +316,9 @@ class PaperBot:
                 self._wait(ctx, POLL_SECONDS)  # orders in flight are still followed
                 continue
             data._frames.clear()
+            for notice in feed.take_notices():  # a data fallback switched on (once a day each)
+                if self.notifier:
+                    self.notifier.alert(notice)
             self._sync_broker(ctx)
 
             completed = now - BAR - GRACE  # bars with ts <= this have closed and been published

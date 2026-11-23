@@ -4,10 +4,20 @@ MemoryStore replaces the Parquet cache: the day's contracts come from the live
 instrument master, and candles are appended as each minute completes. Wrapping
 it in HistoricalMarketData means the strategy sees exactly what it sees in a
 backtest (no look-ahead, fills on the next bar's open).
+
+Fallbacks when INDmoney has no index data (it returned DATA_NOT_AVAILABLE for every index from ~19 Nov
+2026 while options kept working). A minute INDmoney doesn't deliver is filled, in this order, with:
+  1. NSE's value (`nse`: NIFTY 50 and India VIX; SENSEX is a BSE index, not on NSE), read ONCE a day per
+     index (at most NSE_TRIES attempts, NSE_RETRY apart), so NSE never sees enough requests to throttle us.
+     One reading covers the strategy: VIX is read once, from ~09:18, ahead of the 09:22 entry;
+  2. for NIFTY / SENSEX, the level implied by the nearest expiry's near-the-money CE/PE pair
+     (K * discount + CE - PE), which also fills any minute NSE missed.
+Each fallback is announced once a day in `notices`, for the bot to send to Telegram.
 """
 from __future__ import annotations
 
 import logging
+import math
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Callable
 
@@ -22,6 +32,13 @@ log = logging.getLogger(__name__)
 EMPTY = pd.DataFrame(columns=["open", "high", "low", "close", "volume"], index=pd.DatetimeIndex([], name="ts"))
 IST = timezone(timedelta(hours=5, minutes=30))
 SESSION_OPEN = time(9, 15)
+SESSION_CLOSE = time(15, 30)
+FIRST_CANDLE_BY = time(9, 18)  # before this a missing index candle is just the session starting
+STALE_AFTER = timedelta(minutes=3)  # no candle from INDmoney for this long: use the fallbacks
+RETRY_EVERY = timedelta(seconds=55)  # reference-strike searches at most this often
+NSE_TRIES, NSE_RETRY = 3, timedelta(minutes=5)  # one successful NSE read per index per day; failed reads retried
+CARRY_RATE = 0.07  # as backtester.historical_data: removes the forward carry from put-call parity
+NSE_NAMES = {"NIFTY": "NIFTY 50", "INDIAVIX": "INDIA VIX"}  # indices NSE publishes (not SENSEX: BSE)
 
 
 
@@ -72,8 +89,9 @@ class MemoryStore(DataStore):
 
 class LiveFeed:
     def __init__(self, client: IndMoneyClient, store: MemoryStore, underlyings: list[str],
-                 signal_indices: tuple[str, ...] = ("INDIAVIX",), interval: str = "1minute"):
+                 signal_indices: tuple[str, ...] = ("INDIAVIX",), interval: str = "1minute", nse=None):
         self.client = client
+        self.nse = nse  # data.nse.NseIndices: NIFTY 50 / India VIX when INDmoney has none (None = off)
         self.store = store
         self.underlyings = underlyings
         self.interval = interval
@@ -81,6 +99,13 @@ class LiveFeed:
         self._code_to_key: dict[str, tuple[str, str]] = {}  # scrip code -> (exchange, symbol)
         self._symbol_to_code: dict[str, str] = {}
         self._day: date | None = None
+        self._last_real: dict[str, datetime] = {}  # index -> latest candle INDmoney itself delivered today
+        self._refs: dict[str, tuple[float, str, str, date]] = {}  # underlying -> (strike, CE, PE, expiry)
+        self._tried: dict[str, datetime] = {}  # fallback -> when it was last attempted
+        self._announced: set[str] = set()
+        self._nse_tries: dict[str, int] = {}  # index -> NSE reads attempted today (stops at the first success)
+        self._nse_done: set[str] = set()
+        self.notices: list[str] = []  # fallbacks switched on today, for the bot to send to Telegram
         store.fetch_missing = self._fetch_session
 
     def _fetch_session(self, exchange: str, symbol: str) -> pd.DataFrame | None:
@@ -145,13 +170,121 @@ class LiveFeed:
             log.warning("could not load previous sessions' index candles: %s", e)
 
     def poll(self, symbols: list[str], start: datetime, end: datetime) -> None:
-        """Fetch candles in [start, end) for all indices plus the given option symbols."""
+        """Fetch candles in [start, end) for all indices plus the given option symbols (and the options an
+        index is being derived from), then fill whatever INDmoney didn't deliver from the fallbacks."""
+        refs = [s for _, ce, pe, _ in self._refs.values() for s in (ce, pe)]
         codes = [c for c, (_, sym) in self._code_to_key.items() if sym in self.indices]
-        codes += [self._symbol_to_code[s] for s in symbols if s in self._symbol_to_code]
+        codes += [self._symbol_to_code[s] for s in dict.fromkeys([*symbols, *refs]) if s in self._symbol_to_code]
         frames = self.client.historical(codes, self.interval, start, end)
         for code, df in frames.items():
             exchange, symbol = self._code_to_key[code]
             self.store.save_candles(self.interval, exchange, symbol, df)
+            if symbol in self.indices and self._day and not df.empty:
+                today = df.index[df.index.date == self._day]
+                if len(today):
+                    self._last_real[symbol] = today.max().to_pydatetime()
+        self._fill_gaps(end)
+
+    # ---- fallbacks when INDmoney has no index data -------------------------
+
+    def take_notices(self) -> list[str]:
+        out, self.notices = self.notices, []
+        return out
+
+    def _missing(self, name: str, now: datetime) -> bool:
+        """INDmoney isn't delivering this index: nothing by FIRST_CANDLE_BY, or nothing for STALE_AFTER."""
+        last = self._last_real.get(name)
+        return now - last > STALE_AFTER if last else now.time() >= FIRST_CANDLE_BY
+
+    def _due(self, what: str, now: datetime, every: timedelta = RETRY_EVERY) -> bool:
+        if what in self._tried and now - self._tried[what] < every:
+            return False
+        self._tried[what] = now
+        return True
+
+    def _announce(self, key: str, text: str) -> None:
+        if key not in self._announced:
+            self._announced.add(key)
+            log.warning("%s", text)
+            self.notices.append(text)
+
+    def _save_index(self, name: str, values: pd.Series) -> None:
+        self.store.save_candles(self.interval, *index_spec_key(name), pd.DataFrame(
+            {"open": values, "high": values, "low": values, "close": values, "volume": 0.0},
+            index=values.index.rename("ts")))
+
+    def _fill_gaps(self, now: datetime) -> None:
+        if self._day is None or now.date() != self._day or not SESSION_OPEN <= now.time() <= SESSION_CLOSE:
+            return
+        for name in [*self.underlyings, "INDIAVIX"]:
+            if name not in self.indices or not self._missing(name, now):
+                continue
+            if (self.nse and name in NSE_NAMES and name not in self._nse_done
+                    and self._nse_tries.get(name, 0) < NSE_TRIES and self._due(f"nse:{name}", now, NSE_RETRY)):
+                self._nse_tries[name] = self._nse_tries.get(name, 0) + 1
+                self._from_nse(name, now)
+            if name in self.underlyings:
+                self._index_from_options(name, now)  # any minute NSE didn't cover
+
+    def _from_nse(self, name: str, now: datetime) -> None:
+        value = self.nse.last(NSE_NAMES[name])
+        if value is None:
+            if name == "INDIAVIX" and self._nse_tries.get(name, 0) >= NSE_TRIES:
+                self._announce("vix-none", "No India VIX from INDmoney or NSE: the strategy uses its no-VIX stop-loss")
+            return
+        self._nse_done.add(name)  # once a day is enough: never ask NSE again today
+        minute = now.replace(second=0, microsecond=0) - timedelta(minutes=1)  # the minute that just completed
+        self._save_index(name, pd.Series([value], index=pd.DatetimeIndex([minute])))
+        self._announce(f"nse:{name}", f"INDmoney has no {name} data: using NSE's {NSE_NAMES[name]} (now {value:,.2f})")
+
+    def _index_from_options(self, name: str, now: datetime) -> None:
+        ref = self._refs.get(name) or (self._pick_reference(name) if self._due(f"ref:{name}", now) else None)
+        if ref is None:
+            return
+        strike, ce_sym, pe_sym, expiry = ref
+        exchange = get_underlying(name).option_exchange.value
+        ce, pe = (self.store.load_candles(self.interval, exchange, s) for s in (ce_sym, pe_sym))
+        done = now.replace(second=0, microsecond=0) - timedelta(minutes=1)  # the minute in progress isn't final
+        both = ce.index.intersection(pe.index)
+        both = both[(both.date == self._day) & (both <= done)]
+        if both.empty:
+            return
+        expiry_at = datetime.combine(expiry, SESSION_CLOSE)
+        discount = [math.exp(-CARRY_RATE * max((expiry_at - ts).total_seconds(), 0) / (365 * 86400)) for ts in both]
+        level = strike * pd.Series(discount, index=both) + ce.loc[both, "close"] - pe.loc[both, "close"]
+        have = self.store.load_candles(self.interval, *index_spec_key(name)).index
+        new = level[~level.index.isin(have)]
+        if len(new):
+            self._save_index(name, new)
+            self._announce(f"options:{name}", f"INDmoney has no {name} data: using the level implied by its "
+                           f"{expiry:%d %b} {strike:g} CE/PE options (now {level.iloc[-1]:,.2f})")
+        if abs(level.iloc[-1] - strike) > 1.5 * get_underlying(name).strike_step:
+            del self._refs[name]  # moved away from this strike: the next poll picks a nearer pair
+
+    def _pick_reference(self, name: str) -> tuple[float, str, str, date] | None:
+        """The nearest expiry's strike where CE and PE trade closest together (ATM), from live prices."""
+        expiries = [e for e in self.store.expiries(name) if e >= self._day]
+        if not expiries:
+            return None
+        pairs: dict[float, dict[str, str]] = {}
+        for r in self.store.load_contracts(name, expiries[0]).itertuples():
+            pairs.setdefault(float(r.strike_price), {})[r.option_type] = r.trading_symbol
+        codes = [self._symbol_to_code[s] for p in pairs.values() for s in p.values() if s in self._symbol_to_code]
+        try:
+            prices = self.client.ltp(codes)
+        except Exception as e:
+            log.warning("%s: option prices for the index fallback failed: %s", name, e)
+            return None
+        best = None
+        for k, p in pairs.items():
+            ce, pe = (prices.get(self._symbol_to_code.get(p.get(t, ""), "")) for t in ("CE", "PE"))
+            if ce and pe and (best is None or abs(ce - pe) < best[0]):
+                best = (abs(ce - pe), k, p["CE"], p["PE"])
+        if best is None:
+            return None
+        self._refs[name] = (best[1], best[2], best[3], expiries[0])
+        log.info("%s: index fallback uses the %s %g CE/PE pair", name, expiries[0], best[1])
+        return self._refs[name]
 
     def index_bars(self, after: datetime | None, upto: datetime) -> list[datetime]:
         """Today's completed index bar timestamps in (after, upto], across all underlyings."""

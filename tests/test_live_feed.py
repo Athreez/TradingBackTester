@@ -1,3 +1,4 @@
+import pytest
 from datetime import date
 
 import pandas as pd
@@ -79,3 +80,137 @@ def test_previous_sessions_are_loaded_but_never_replayed_as_bars(tmp_path):
         {"open": 1.0, "high": 1.0, "low": 1.0, "close": 1.0, "volume": 0.0}, index=idx))
     bars = feed.index_bars(None, pd.Timestamp("2026-11-03 09:30").to_pydatetime())
     assert [b.strftime("%m-%d %H:%M") for b in bars] == ["11-03 09:15", "11-03 09:16"]
+
+
+# ---- fallbacks when INDmoney has no index data: INDmoney -> NSE -> option-implied ---------------------
+
+from datetime import datetime  # noqa: E402
+
+from paper_trader.live_feed import index_spec_key  # noqa: E402
+
+DAY = date(2026, 11, 23)  # Monday, NIFTY expiry
+MINUTES = pd.date_range(f"{DAY} 09:15", f"{DAY} 09:24", freq="1min", name="ts")
+
+
+class NoIndexClient:
+    """INDmoney as on 23 Nov 2026: options trade, every index returns nothing."""
+
+    def __init__(self, index_candles: bool = False):
+        self.index_candles = index_candles
+        self.ltp_calls = 0
+        strikes = [25500.0, 25600.0, 25700.0]
+        self.rows = [(k, t) for k in strikes for t in ("CE", "PE")]
+        self.code = {f"NIFTY26NOV23{int(k)}{t}": f"NFO_{i}" for i, (k, t) in enumerate(self.rows, 100)}
+        # NIFTY at 25640: CE - PE = 40 at 25600, the ATM pair
+        self.price = {"25600CE": 100.0, "25600PE": 60.0, "25500CE": 170.0, "25500PE": 30.0,
+                      "25700CE": 50.0, "25700PE": 110.0}
+
+    def instruments(self, source):
+        return pd.DataFrame({
+            "TRADING_SYMBOL": [f"NIFTY-Nov2026-{int(k)}-{t}" for k, t in self.rows],
+            "OPTION_TYPE": [t for _, t in self.rows], "EXPIRY_DATE": ["11/23/2026 14:00"] * len(self.rows),
+            "LOT_UNITS": [65] * len(self.rows), "STRIKE_PRICE": [k for k, _ in self.rows],
+            "SECURITY_ID": [int(self.code[f"NIFTY26NOV23{int(k)}{t}"][4:]) for k, t in self.rows]})
+
+    def index_scrip_code(self, index_name, exchange):
+        return {"NIFTY 50": "NSE_40000001", "INDIA VIX": "NSE_40000107"}[index_name.upper()]
+
+    def _key(self, code):
+        sym = next(s for s, c in self.code.items() if c == code)
+        return sym[-7:]
+
+    def historical(self, codes, interval, start, end):
+        out = {}
+        for c in codes:
+            if c.startswith("NSE_4"):
+                if self.index_candles and c == "NSE_40000001":
+                    out[c] = pd.DataFrame({"open": 25640.0, "high": 25640.0, "low": 25640.0, "close": 25640.0,
+                                           "volume": 0.0}, index=MINUTES)
+                continue  # DATA_NOT_AVAILABLE
+            p = self.price[self._key(c)]
+            out[c] = pd.DataFrame({"open": p, "high": p, "low": p, "close": p, "volume": 1.0}, index=MINUTES)
+        return out
+
+    def ltp(self, codes):
+        self.ltp_calls += 1
+        return {c: self.price[self._key(c)] for c in codes}
+
+
+class FakeNse:
+    def __init__(self, values):
+        self.values, self.asked = values, []
+
+    def last(self, index):
+        self.asked.append(index)
+        return self.values.get(index)
+
+
+def no_index_feed(tmp_path, nse=None, index_candles=False):
+    store = MemoryStore()
+    store.root = tmp_path
+    for name, code in (("NIFTY", "NSE_40000001"), ("INDIAVIX", "NSE_40000107")):
+        store.set_index_code(name, code)
+    client = NoIndexClient(index_candles)
+    feed = LiveFeed(client, store, ["NIFTY"], nse=nse)
+    feed.load_contracts(DAY)
+    return feed, store, client
+
+
+def index_closes(store, name="NIFTY"):
+    df = store.load_candles("1minute", *index_spec_key(name))
+    return df[df.index.date == DAY]["close"]
+
+
+def test_option_implied_index_fills_every_minute_when_nse_is_off(tmp_path):
+    feed, store, client = no_index_feed(tmp_path)
+    feed.poll([], datetime(2026, 11, 23, 9, 15), datetime(2026, 11, 23, 9, 25, 5))
+    closes = index_closes(store)
+    assert len(closes) == len(MINUTES)  # the bot's clock keeps ticking
+    assert closes.iloc[-1] == pytest.approx(25640, abs=2)  # 25600 + 100 - 60, less ~1.2 of carry to 15:30
+    assert feed.index_bars(None, datetime(2026, 11, 23, 9, 24))[-1] == datetime(2026, 11, 23, 9, 24)
+    assert len(feed.take_notices()) == 1 and feed.take_notices() == []  # announced once
+
+
+def test_nse_first_then_options_for_the_rest(tmp_path):
+    nse = FakeNse({"NIFTY 50": 25645.5, "INDIA VIX": 18.1})
+    feed, store, _ = no_index_feed(tmp_path, nse=nse)
+    feed.poll([], datetime(2026, 11, 23, 9, 15), datetime(2026, 11, 23, 9, 25, 5))
+    closes = index_closes(store)
+    assert closes[pd.Timestamp(f"{DAY} 09:24")] == 25645.5  # NSE's value for the minute that just completed
+    assert closes[pd.Timestamp(f"{DAY} 09:20")] == pytest.approx(25640, abs=2)  # earlier minutes: options
+    assert index_closes(store, "INDIAVIX").iloc[-1] == 18.1
+    notices = " | ".join(feed.take_notices())
+    assert "NSE's NIFTY 50" in notices and "NSE's INDIA VIX" in notices
+
+
+def test_indmoney_data_means_no_fallback(tmp_path):
+    nse = FakeNse({"NIFTY 50": 1.0, "INDIA VIX": 1.0})
+    feed, store, client = no_index_feed(tmp_path, nse=nse, index_candles=True)
+    feed.poll([], datetime(2026, 11, 23, 9, 15), datetime(2026, 11, 23, 9, 25, 5))
+    assert index_closes(store).iloc[-1] == 25640.0 and client.ltp_calls == 0
+    assert "NIFTY 50" not in nse.asked  # NIFTY is fine; only the missing VIX goes to NSE
+    assert all("NIFTY data" not in n for n in feed.take_notices())
+
+
+def test_no_fallback_in_the_first_minutes(tmp_path):
+    feed, store, client = no_index_feed(tmp_path, nse=FakeNse({"NIFTY 50": 1.0}))
+    feed.poll([], datetime(2026, 11, 23, 9, 15), datetime(2026, 11, 23, 9, 17))
+    assert index_closes(store).empty and client.ltp_calls == 0 and feed.take_notices() == []
+
+
+def test_nse_is_asked_once_a_day_per_index(tmp_path):
+    nse = FakeNse({"NIFTY 50": 25645.5, "INDIA VIX": 18.1})
+    feed, store, _ = no_index_feed(tmp_path, nse=nse)
+    for m in range(20, 60):  # 40 minutes of 5-second polls' worth of calls
+        feed.poll([], datetime(2026, 11, 23, 9, 15), datetime(2026, 11, 23, 9, m, 5))
+    assert sorted(nse.asked) == ["INDIA VIX", "NIFTY 50"]  # one read each, all day
+    assert len(index_closes(store)) == len(MINUTES)  # the rest of the minutes come from options
+
+
+def test_failed_nse_reads_are_retried_a_few_times_then_dropped(tmp_path):
+    nse = FakeNse({})  # NSE answers nothing
+    feed, _, _ = no_index_feed(tmp_path, nse=nse)
+    for m in range(20, 60):
+        feed.poll([], datetime(2026, 11, 23, 9, 15), datetime(2026, 11, 23, 9, m, 5))
+    assert nse.asked.count("INDIA VIX") == 3 and nse.asked.count("NIFTY 50") == 3
+    assert any("No India VIX" in n for n in feed.take_notices())
