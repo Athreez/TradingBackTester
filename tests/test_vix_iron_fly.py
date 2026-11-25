@@ -5,6 +5,7 @@ import pandas as pd
 import pytest
 
 from backtester.run import run_backtest
+from core.registry import load_strategy
 from data.store import DataStore
 from strategies.vix_iron_fly.strategy import VixIronFly
 
@@ -12,7 +13,7 @@ DAY = "2025-09-08"  # Monday -> NIFTY
 EXPIRY = date(2025, 9, 9)
 # Fixed 50% SL-M, +/-400 hedges, no VIX gating or hedge liquidity check, so these tests don't depend on config.yaml defaults.
 BASE = {"vix_regimes": [], "stop_loss_pct": 50, "skip_expiry_day": False, "vix_min": None, "vix_max": None,
-        "vix_unavailable_stop_loss_pct": None,
+        "vix_unavailable_stop_loss_pct": None, "max_loss_rupees": None,
         "hedge_liquidity": {"min_lots": 0}, "stop_order": {"type": "market"},
         "schedule": {"NIFTY": {"hedge_distance": 400, "lots": 1}, "SENSEX": {"hedge_distance": 1300, "lots": 1}}}
 SYMS = {
@@ -261,3 +262,77 @@ def test_no_vix_trades_with_the_fallback_stop(store):
     fills = {(f.tag, f.instrument.symbol): f for f in result.fills}
     short_ce = fills[("short:CE", "NIFTY25SEP0924000CE")].price
     assert fills[("sl:CE", "NIFTY25SEP0924000CE")].price == pytest.approx(round(short_ce * 1.3, 2) * 1.0005)
+
+
+class _PnlCtx:
+    """Just enough Context for the max-loss check: no open legs, so P&L = day_cash."""
+
+    def __init__(self):
+        self.broker = SimpleNamespace(positions=lambda: {})
+        self.closed = []
+
+    def cancel_all(self):
+        pass
+
+    def square_off_all(self, tag):
+        self.closed.append(tag)
+
+
+@pytest.mark.parametrize("cap, path, exit_at", [
+    (None, [100, 1000, 2000, 1, 0], 4),         # floors -1900, -1000, 0: exits when P&L is back to 0
+    (None, [-1999], None),                       # never below -2000
+    (None, [-2000], 0),                          # max loss
+    (None, [3000, 1000], 1),                     # keeps trailing: floor +1000 after a +3000 best
+    (0, [3000, 1000, 1], None),                  # capped at break-even: floor stays 0
+    (0, [3000, 0], 1),
+])
+def test_trailing_max_loss(cap, path, exit_at):
+    s, _ = load_strategy("vix_iron_fly", {**BASE, "max_loss_rupees": 2000, "trail_max_loss_to": cap})
+    s._day, s.state, s.note, s.day_peak = date(2025, 9, 8), "OPEN", "", 0.0
+    ctx = _PnlCtx()
+    hit_at = None
+    for i, pnl in enumerate(path):
+        s.day_cash = pnl
+        if s.check_max_loss(ctx, datetime(2025, 9, 8, 10, i)):
+            hit_at = i
+            break
+    assert hit_at == exit_at and (ctx.closed == ["max-loss"]) is (exit_at is not None)
+
+
+def test_max_loss_closes_every_leg(store):
+    """CE short (sold ~100) runs from 110 to a 160 high in the 10:30 minute; its 50% stop is at ~150. The
+    -2,000 floor is reached on the way, at ~126.7: every leg closes there, inside that minute, not at the stop."""
+    result = run_backtest("vix_iron_fly", date(2025, 9, 8), date(2025, 9, 8), store=store,
+                          overrides={**BASE, "on_stop_loss": "exit_side", "max_loss_rupees": 2000})
+    fills = [f for f in result.fills if f.tag == "max-loss"]
+    assert len(fills) == 4 and all(f.ts == datetime(2025, 9, 8, 10, 30) for f in fills)
+    assert not any(f.tag.startswith("sl:") or f.tag == "exit-time" for f in result.fills)
+    short_ce = next(f for f in result.fills if f.tag == "short:CE")
+    buy_back = next(f for f in fills if f.instrument == short_ce.instrument)
+    assert buy_back.price == pytest.approx((short_ce.price + 2000 / 75) * 1.0005, rel=1e-3)
+    gross = sum(f.quantity * f.price * (1 if f.side.value == "SELL" else -1) for f in result.fills)
+    assert gross == pytest.approx(-2000, abs=60)  # the floor, plus slippage on the way out
+    assert result.broker.positions() == {} and result.broker.open_orders() == []
+
+
+def test_close_only_check_still_works_without_fill_now(store, monkeypatch):
+    """Live / no SimBroker.fill_now: the check runs on bar closes (the live bot adds its live-price check)."""
+    from backtester.sim_broker import SimBroker
+    monkeypatch.delattr(SimBroker, "fill_now")
+    result = run_backtest("vix_iron_fly", date(2025, 9, 8), date(2025, 9, 8), store=store,
+                          overrides={**BASE, "on_stop_loss": "exit_side", "max_loss_rupees": 2000})
+    tags = [f.tag for f in result.fills]
+    assert tags.count("max-loss") == 3 and "sl:CE" in tags  # stop first, the rest at the next open
+
+
+def test_in_minute_path_never_puts_both_shorts_at_their_highs():
+    """Both shorts sold at 100 and both show a 130 high in the same minute: the market can't be up and down
+    at once, so the worst consistent path is -2,250 + 750 = -1,500 (above a -2,000 floor), not -4,500."""
+    from core.models import Bar, Exchange, Instrument, OptionType
+    s, _ = load_strategy("vix_iron_fly", {**BASE, "max_loss_rupees": 2000})
+    s.day_cash, s.day_peak = 15000.0, 0.0  # two shorts sold at 100 x 75
+    bar = Bar(datetime(2025, 9, 8, 10, 0), 100, 130, 90, 110)
+    legs = {Instrument(f"X{t}", Exchange.NFO, "NIFTY", 75, date(2025, 9, 9), 24000.0, OptionType(t)): (-75, bar)
+            for t in ("CE", "PE")}
+    assert all(s._path_to_floor(legs, {}, -2000, up) is None for up in (True, False))
+    assert s._path_to_floor(legs, {}, -1400, True) is not None  # a tighter floor is reached on the way up

@@ -12,7 +12,7 @@ from __future__ import annotations
 import logging
 from datetime import date, datetime, time, timedelta
 
-from core.models import Fill, Instrument, OptionType
+from core.models import Fill, Instrument, OptionType, Order, OrderType, Side
 from core.strategy_base import Context, Strategy
 from data.underlyings import get_underlying
 
@@ -78,6 +78,14 @@ class VixIronFly(Strategy):
         # Stop-loss % when no India VIX is available at entry (INDmoney and NSE both down); null = no trade.
         missing = params.get("vix_unavailable_stop_loss_pct")
         self.vix_missing_sl = None if missing is None else float(missing)
+        # Trailing max loss on the day's total P&L (all legs: closed + open at the last candle, before charges):
+        # exit everything once P&L <= max(-max_loss, peak - max_loss). trail_max_loss_to: the highest the
+        # floor may trail to (e.g. 0 = stop at break-even; null = keep trailing). null max_loss = off.
+        max_loss = params.get("max_loss_rupees")
+        self.max_loss = None if max_loss is None else float(max_loss)
+        cap = params.get("trail_max_loss_to")
+        self.trail_cap = None if cap is None else float(cap)
+        self.day_cash, self.day_peak = 0.0, 0.0
         self._day: date | None = None
 
     def _pick_underlying(self, ctx: Context, today: date) -> tuple[str, dict] | None:
@@ -140,6 +148,7 @@ class VixIronFly(Strategy):
         self.hedges: dict[OptionType, Instrument] = {}
         self.lots = 0
         self.short_px = {}
+        self.day_cash, self.day_peak = 0.0, 0.0  # premium received - paid today; best P&L so far
         self.day_sl_pct = self.sl_pct
         self.day_vix: float | None = None
         self.note = "no expiry data for any underlying" if self.today is None else "waiting for entry time"
@@ -164,6 +173,8 @@ class VixIronFly(Strategy):
                 return
             self._enter(ctx)
         elif self.state == "OPEN" and clock.time() < self.exit_time:
+            if self.max_loss is not None and self.check_max_loss(ctx, clock):
+                return
             self._chase_stops(ctx, clock)
         elif self.state == "OPEN" and clock.time() >= self.exit_time:
             ctx.cancel_all()
@@ -171,7 +182,120 @@ class VixIronFly(Strategy):
             self.state = "DONE"
             self.note += f"; exited at {clock:%H:%M}"
 
+    def day_pnl(self, ctx: Context, prices: dict[Instrument, float] | None = None) -> float:
+        """Today's P&L across all legs: premium in - premium out, plus open legs at `prices` (the live bot's
+        latest quotes) or else their last candle's close."""
+        open_value = 0.0
+        for inst, pos in ctx.broker.positions().items():
+            price = (prices or {}).get(inst)
+            if price is None:
+                bar = ctx.data.last_bar(inst)
+                price = bar.close if bar else pos.avg_price
+            open_value += pos.quantity * price
+        return self.day_cash + open_value
+
+    def _floor(self) -> float:
+        floor = self.day_peak - self.max_loss
+        if self.trail_cap is not None:
+            floor = min(floor, self.trail_cap)
+        return max(floor, -self.max_loss)
+
+    def check_max_loss(self, ctx: Context, clock: datetime, prices: dict[Instrument, float] | None = None) -> bool:
+        """Exit everything if today's P&L is at or below the trailing floor. Called on every bar's close, and by
+        the live bot on every poll with live prices (so a fast market overshoots by seconds, not a minute)."""
+        if self.max_loss is None or self.state != "OPEN":
+            return False
+        pnl = self.day_pnl(ctx, prices)
+        self.day_peak = max(self.day_peak, pnl)
+        floor = self._floor()
+        if pnl > floor:
+            return False
+        ctx.cancel_all()
+        ctx.square_off_all(tag="max-loss")
+        self.state = "DONE"
+        self.note += f"; max loss hit at {clock:%H:%M:%S} (P&L {pnl:,.0f}, best {self.day_peak:,.0f}, floor {floor:,.0f})"
+        log.info("%s: %s", self._day, self.note)
+        return True
+
+    def before_bar_fills(self, ctx: Context, ts: datetime) -> None:
+        """Backtests (SimBroker): was the max-loss floor reached *inside* this minute? The live bot checks
+        every few seconds, so a 1-minute backtest that only looks at closes overshoots on fast days.
+
+        Two consistent paths are tried: the market rising through the minute (calls from open to high, puts
+        from open to low) and falling (the reverse), every leg moving linearly together. Along a path a pending
+        stop fills at its trigger when reached; if the day's P&L reaches the floor, every remaining leg is
+        closed at its price there and the remaining orders are cancelled (the path reaching it first wins).
+        If neither path reaches the floor, the bar is processed normally."""
+        if self.max_loss is None or getattr(self, "state", None) != "OPEN" or not hasattr(ctx.broker, "fill_now"):
+            return
+        bars = {}
+        for inst, pos in ctx.broker.positions().items():
+            bar = ctx.data.bar_at(inst, ts)
+            if bar is None:
+                return  # a leg didn't trade this minute: can't place the path
+            bars[inst] = (pos.quantity, bar)
+        if not bars:
+            return
+        floor = self._floor()
+        stops = {o.instrument: o for o in ctx.broker.open_orders() if o.trigger_price is not None and o.side is Side.BUY}
+        hits = [h for h in (self._path_to_floor(bars, stops, floor, up) for up in (True, False)) if h]
+        if hits:
+            _, stops_hit, closes = min(hits, key=lambda h: h[0])
+            self._exit_inside_bar(ctx, ts, stops_hit, closes, floor)
+
+    def _path_to_floor(self, bars: dict, stops: dict, floor: float, up: bool):
+        """(where along the minute the floor is reached, stops filled before it, legs to close at what price),
+        or None, for the market moving up (calls to their high, puts to their low) or down through the minute."""
+        legs = []  # [instrument, signed qty, open, end of this path]
+        for inst, (qty, bar) in bars.items():
+            rises = (inst.option_type is OptionType.CE) == up
+            legs.append([inst, qty, bar.open, bar.high if rises else bar.low])
+        events = []  # (t, leg, stop): where a short's stop is reached on this path
+        for leg in legs:
+            o = stops.get(leg[0])
+            if o is None or leg[1] >= 0:
+                continue
+            if leg[2] >= o.trigger_price:
+                events.append((0.0, leg, o))
+            elif leg[3] >= o.trigger_price:
+                events.append(((o.trigger_price - leg[2]) / (leg[3] - leg[2]), leg, o))
+        events.sort(key=lambda e: e[0])
+
+        def price(leg, t):
+            return leg[2] + t * (leg[3] - leg[2])
+
+        cash, active, done, t_prev = self.day_cash, list(legs), [], 0.0
+        for t_next, leg, stop in events + [(1.0, None, None)]:
+            p0 = cash + sum(l[1] * price(l, t_prev) for l in active)
+            p1 = cash + sum(l[1] * price(l, t_next) for l in active)
+            if p1 <= floor:
+                t_hit = t_prev if p0 <= floor else t_prev + (floor - p0) / (p1 - p0) * (t_next - t_prev)
+                return t_hit, done, [(l, price(l, t_hit)) for l in active]
+            if leg is None:
+                return None
+            fill_px = max(leg[2], stop.trigger_price)
+            done.append((stop, fill_px))
+            cash += leg[1] * fill_px  # buying back the short: leg[1] < 0
+            active.remove(leg)
+            t_prev = t_next
+        return None
+
+    def _exit_inside_bar(self, ctx: Context, ts: datetime, stops_hit: list, closes: list, floor: float) -> None:
+        self.state = "DONE"  # before the fills: the stops' on_fill must not start a hedge exit
+        for stop, px in stops_hit:
+            self.on_fill(ctx, ctx.broker.fill_now(stop, px, ts))
+        ctx.cancel_all()
+        for leg, px in closes:
+            inst, qty = leg[0], leg[1]
+            order = Order(inst, Side.SELL if qty > 0 else Side.BUY, abs(qty), OrderType.MARKET, tag="max-loss",
+                          created_at=ts)
+            self.on_fill(ctx, ctx.broker.fill_now(order, px, ts))
+        self.note += f"; max loss hit inside the {ts:%H:%M} minute (floor {floor:,.0f}, P&L {self.day_cash:,.0f})"
+        log.info("%s: %s", self._day, self.note)
+
     def on_fill(self, ctx: Context, fill: Fill) -> None:
+        if fill.ts.date() == self._day:
+            self.day_cash += fill.quantity * fill.price * (1 if fill.side.value == "SELL" else -1)
         kind, _, side = fill.tag.partition(":")
         if kind == "short":
             self.short_px[side] = fill.price

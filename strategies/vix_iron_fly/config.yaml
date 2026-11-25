@@ -40,6 +40,11 @@ params:
   vix_regimes:
     - {vix_below: 11, stop_loss_pct: 40}
     - {vix_above: 14, stop_loss_pct: 30}
+  # Trailing max loss: exit everything when the day's P&L (all legs, before charges) falls this far below its
+  # best so far, never lower than -max_loss (+100 best -> exit at -1,900; +2,000 -> 0; +3,000 -> +1,000).
+  # The live bot checks it on live prices every poll. null = off.
+  max_loss_rupees: 2000
+  trail_max_loss_to: null     # e.g. 0: the floor stops trailing at break-even (null = keeps trailing)
   vix_unavailable_stop_loss_pct: 30  # no India VIX at entry (INDmoney and NSE both down): trade with this stop
   stop_loss_pct: 30          # only used if vix_regimes is emptied
   vix_min: null

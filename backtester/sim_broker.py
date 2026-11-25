@@ -71,6 +71,14 @@ class SimBroker(Broker):
             new_fills.append(self._record_fill(order, price, ts))
         return new_fills
 
+    def fill_now(self, order: Order, price: float, ts: datetime) -> Fill:
+        """Fill an order at `price` inside the current bar: a backtest's estimate of an exit made between candle
+        closes (the live bot checks every few seconds). A pending order leaves the book; a new one is recorded."""
+        if self._pending.pop(order.id, None) is None:
+            self._orders.append(order)
+        order.status = OrderStatus.FILLED
+        return self._record_fill(order, self.costs.fill_price(order.side, price), ts)
+
     def settle(self, instrument: Instrument, price: float, ts: datetime) -> Fill | None:
         """Cash-settle a position at a fixed price (intrinsic value at expiry)."""
         pos = self._positions.get(instrument)

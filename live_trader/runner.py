@@ -142,6 +142,7 @@ class LiveBot(PaperBot):
             return
         for fill in b.take_fills():
             self.strategy.on_fill(ctx, fill)
+        self._check_max_loss(ctx)
         if b.entry_failed:
             self._abandon_entry(ctx)
         b.send_pending()
@@ -157,6 +158,24 @@ class LiveBot(PaperBot):
             paper._pause(min(left, FAST_POLL_SECONDS))
             if self.broker.in_flight():
                 self._sync_broker(ctx)
+
+    def _check_max_loss(self, ctx: Context) -> None:
+        """The strategy's trailing max loss on live option prices at every poll (every 5 s, every second
+        while orders are in flight), instead of only at each minute's close."""
+        s, b = self.strategy, self.broker
+        if getattr(s, "max_loss", None) is None or getattr(s, "state", None) != "OPEN":
+            return
+        positions = b.positions()
+        codes = {b.codes[i.symbol]: i for i in positions if i.symbol in b.codes}
+        if not codes or len(codes) < len(positions):
+            return
+        try:
+            quotes = self.client.ltp(list(codes))
+        except Exception as e:  # the bar-close check still runs
+            log.debug("live prices for the max-loss check failed: %s", e)
+            return
+        if len(quotes) == len(codes):
+            s.check_max_loss(ctx, ist_now(), {codes[c]: p for c, p in quotes.items()})
 
     def _abandon_entry(self, ctx: Context) -> None:
         """An entry leg failed: close whatever did fill and stop for the day (never hold an unhedged fly)."""

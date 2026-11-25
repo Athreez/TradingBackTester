@@ -66,6 +66,9 @@ def run_bar(strategy: Strategy, ctx: Context, broker: SimBroker, data: Historica
     """One bar: fill pending orders at this bar's open, then let the strategy see the completed bar.
     Shared by the backtester and the paper trader so both follow identical rules."""
     data.set_time(ts)
+    hook = getattr(strategy, "before_bar_fills", None)  # e.g. a max loss reached inside this bar
+    if hook:
+        hook(ctx, ts)
     fills = broker.process(ts)
     for fill in fills:
         strategy.on_fill(ctx, fill)

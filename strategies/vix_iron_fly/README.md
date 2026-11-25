@@ -107,3 +107,22 @@ Backtest notes: a stop triggers when a 1-minute candle's high touches the trigge
 and fills at the trigger (or the open, if it gapped through) when that is within
 the limit; otherwise it rests at the limit until the chase replaces it. Expiry weekdays moved
 in Sep 2025 (NIFTY Thu -> Tue, SENSEX Tue -> Thu).
+
+### Trailing max loss (on: 2,000)
+
+`max_loss_rupees: 2000` exits every leg once the day's P&L (all legs, before charges) is 2,000 below its
+best so far, never lower than -2,000 (best +100 -> exit at -1,900, +2,000 -> 0, +3,000 -> +1,000). The live
+bot checks it on live option prices at every poll; backtests check inside each minute (the market moving
+up or down through the candle, stops filling at their triggers on the way), so a fast minute doesn't
+overshoot. INDmoney data, 2 Apr 2025 - 9 Nov 2026, 09:22 entry:
+
+| Max loss | Net | Max drawdown | Worst day | Win % |
+|---|---|---|---|---|
+| none | +1,33,584 | -21,518 | -5,876 | 66 |
+| 1,500 | +87,784 | -18,221 | -1,677 | 44 |
+| **2,000** | **+1,09,948** | **-16,077** | **-2,169** | 51 |
+| 2,500 | +1,07,228 | -16,899 | -2,670 | 53 |
+| 3,000 | +1,17,128 | -18,745 | -3,171 | 57 |
+
+Stopping the trail at break-even (`trail_max_loss_to: 0`) did worse at every amount. 09:22 is the
+luckiest entry minute for the no-limit version, so the profit given up is likely smaller than shown.

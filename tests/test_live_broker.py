@@ -484,3 +484,19 @@ def test_live_bot_follows_orders_every_second_between_polls(monkeypatch):
     monkeypatch.setattr(live.paper, "_pause", lambda s: (slept.append(s), t.__setitem__("now", t["now"] + s)))
     bot._wait(None, 5)
     assert slept == [1, 1, 1, 1, 1] and len(synced) == 2  # synced only while something was in flight
+
+
+def test_live_bot_checks_max_loss_on_live_prices():
+    from types import SimpleNamespace
+    seen = []
+    bot = LiveBot.__new__(LiveBot)
+    bot.strategy = SimpleNamespace(max_loss=2000, state="OPEN",
+                                   check_max_loss=lambda ctx, clock, prices: seen.append(prices))
+    bot.broker = SimpleNamespace(positions=lambda: {INST: object(), HEDGE: object()},
+                                 codes={INST.symbol: "NFO_1", HEDGE.symbol: "NFO_2"})
+    bot.client = SimpleNamespace(ltp=lambda codes: {"NFO_1": 131.5, "NFO_2": 4.2})
+    bot._check_max_loss(None)
+    assert seen == [{INST: 131.5, HEDGE: 4.2}]
+    bot.client = SimpleNamespace(ltp=lambda codes: {"NFO_1": 131.5})  # a quote missing: leave it to the bar close
+    bot._check_max_loss(None)
+    assert len(seen) == 1
