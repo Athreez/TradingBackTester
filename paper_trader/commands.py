@@ -143,10 +143,10 @@ class CommandHandler:
         if s.get("halted"):
             lines.append(f"⛔ No new entries: {html.escape(s['halted'])}")
         fig = s.get("indmoney") if s.get("mode") == "live" else None
-        if fig:  # live: INDmoney's own positions and P&L
+        if fig:  # live: the bot's own legs and P&L (INDmoney prices)
             open_legs = [p for p in fig["positions"] if p["qty"]]
             if open_legs:
-                lines.append("<b>Open legs (INDmoney)</b>")
+                lines.append("<b>Open legs (bot)</b>")
                 lines += [f"{p['contract']} {p['qty']:+d} @ {p['avg_price']:.2f}" for p in open_legs]
         elif s.get("positions"):
             lines.append("<b>Open legs</b>")
@@ -163,7 +163,7 @@ class CommandHandler:
                 lim = f" limit {o['limit']}" if o.get("limit") else ""
                 lines.append(f"{o['side']} {o['symbol']} × {o['qty']} trigger {o.get('trigger')}{lim}")
         if fig:
-            lines.append(f"INDmoney today {_inr(fig['net'], True)} (unrealized {_inr(fig['unrealized'], True)}) · "
+            lines.append(f"Today (bot's trades) {_inr(fig['net'], True)} (unrealized {_inr(fig['unrealized'], True)}) · "
                          f"capital {_inr(s.get('capital') or 0)} · as of {fig['at'][11:16]}")
         else:
             lines.append(f"Equity {_inr(s.get('equity', 0))}")
@@ -187,7 +187,7 @@ class CommandHandler:
         return "\n".join(lines)
 
     def _indmoney_pnl(self, s: dict) -> str:
-        """Live bot: INDmoney's figures (today from /funds, earlier days as recorded at each close)."""
+        """Live bot: P&L of the bot's own orders at INDmoney's prices (trades made outside the bot not counted)."""
         from live_trader import figures as ind
         fig, rows, today = s.get("indmoney"), ind.read_daily(self.paths.log_dir), self.now().date()
         recorded = {r["date"] for r in rows}
@@ -196,7 +196,7 @@ class CommandHandler:
             past = sum(float(r["net"]) for r in rows if date.fromisoformat(r["date"]) >= day)
             return past + (fig["net"] if fig and today.isoformat() not in recorded else 0.0)
 
-        lines = ["<b>INDmoney P&L</b>"]
+        lines = ["<b>P&L (bot's trades, INDmoney prices)</b>"]
         if fig:
             lines.append(f"Today {_inr(fig['net'], True)} (realized {_inr(fig['realized'], True)}, unrealized "
                          f"{_inr(fig['unrealized'], True)}, brokerage {_inr(fig['brokerage'])}, charges {_inr(fig['charges'])})")
@@ -244,7 +244,7 @@ class CommandHandler:
                    for r in rows]
             traded = [r for r in rows if int(r["traded"])]
             out.append(f"\n{len(traded)} traded, {sum(float(r['net']) > 0 for r in traded)} won, "
-                       f"net {_inr(sum(float(r['net']) for r in rows), True)} (INDmoney)")
+                       f"net {_inr(sum(float(r['net']) for r in rows), True)} (bot's trades)")
             return "\n".join(out)
         rows = self._daily()[-n:]
         if not rows:

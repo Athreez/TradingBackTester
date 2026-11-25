@@ -148,9 +148,10 @@ class TradeNotifier:
         self.tg.send(f"⚠️ <b>{html.escape(text)}</b>")
 
     def indmoney_day_summary(self, day: date, fig: dict, total: float, strategy, capital: float | None = None) -> None:
-        """Live bot: the day as INDmoney reports it (/funds)."""
+        """Live bot: the day from the bot's own orders, at INDmoney's fill prices (trades made outside the bot
+        are not counted)."""
         today = getattr(strategy, "today", None)
-        lines = [f"📊 <b>{day:%a %d %b} {today[0] if today else ''}</b> · INDmoney",
+        lines = [f"📊 <b>{day:%a %d %b} {today[0] if today else ''}</b> · bot's trades",
                  f"Net <b>{inr(fig['net'], True)}</b> (realized {inr(fig['realized'], True)}, "
                  f"unrealized {inr(fig['unrealized'], True)}, brokerage {inr(fig['brokerage'])}, "
                  f"charges {inr(fig['charges'])})",

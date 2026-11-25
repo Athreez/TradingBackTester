@@ -81,10 +81,10 @@ def test_live_pnl_shows_indmoney_figures_only(live_handler):
 def test_live_status_and_history(live_handler):
     h, _ = live_handler
     status = h.handle("/status")
-    assert "NIFTY 25050 CE 17 Nov -65 @ 120.50" in status and "INDmoney today +Rs 1,078" in status
+    assert "NIFTY 25050 CE 17 Nov -65 @ 120.50" in status and "Today (bot's trades) +Rs 1,078" in status
     assert "Equity" not in status
     hist = h.handle("/history")
-    assert "Fri 13 Nov" in hist and "+Rs 800" in hist and "(INDmoney)" in hist
+    assert "Fri 13 Nov" in hist and "+Rs 800" in hist and "(bot's trades)" in hist
 
 
 def test_dashboard_live_view_uses_indmoney(tmp_path, monkeypatch):
@@ -121,3 +121,33 @@ def test_capital_moves_only_with_closed_days(tmp_path):
     ind.append(tmp_path, ind.DAILY, ind.daily_row(date(2026, 11, 13), {**f, "net": 1200.0}, traded=True))
     ind.append(tmp_path, ind.DAILY, ind.daily_row(date(2026, 11, 16), {**f, "net": -450.5}, traded=True))
     assert ind.capital(tmp_path, 225000) == pytest.approx(225000 + 1200 - 450.5)  # today's running P&L not included
+
+
+def test_bot_figures_count_only_the_bots_own_orders():
+    """16 Nov's 8 fills: realized -4,231.50 from the bot's orders; a trade you make yourself is never seen
+    because only the bot's fills are passed in. An open leg is valued at its live price."""
+    from core.models import Exchange, Fill, Instrument, OptionType, Position, Side
+
+    def opt(k, t):
+        return Instrument(f"NIFTY26NOV17{k}{t}", Exchange.NFO, "NIFTY", 65, date(2026, 11, 17), float(k), OptionType[t])
+
+    ce, pe, hce, hpe = opt(25250, "CE"), opt(25250, "PE"), opt(25750, "CE"), opt(24750, "PE")
+    rows = [(hce, Side.BUY, 6.6, 11.99, "hedge:CE"), (hpe, Side.BUY, 8.2, 12.04, "hedge:PE"),
+            (ce, Side.SELL, 114.5, 26.09, "short:CE"), (pe, Side.SELL, 99.85, 24.26, "short:PE"),
+            (ce, Side.BUY, 148.6, 16.14, "sl:CE"), (hce, Side.SELL, 7.2, 12.7, "hedge-exit:CE"),
+            (pe, Side.BUY, 129.65, 15.59, "sl:PE"), (hpe, Side.SELL, 6.4, 12.6, "hedge-exit:PE")]
+    fills = [Fill(i, inst, side, 65, px, AT, charges=ch, tag=tag) for i, (inst, side, px, ch, tag) in enumerate(rows)]
+    f = ind.bot_figures(fills, {}, {}, AT, 10.0, FUNDS)
+    assert f["realized"] == pytest.approx(-4231.5) and f["unrealized"] == 0
+    assert f["brokerage"] == 80 and f["charges"] == pytest.approx(131.41 - 80)
+    assert f["net"] == pytest.approx(-4231.5 - 131.41) and f["available"] == 61234.5
+    assert [p["contract"] for p in f["positions"]][:2] == ["NIFTY 25750 CE 17 Nov", "NIFTY 24750 PE 17 Nov"]
+    assert f["positions"][2]["realized"] == pytest.approx((114.5 - 148.6) * 65)
+
+    # the shorts still open: valued at live prices (no live price = at cost)
+    open_fills = fills[:4]
+    pos = {ce: Position(ce, -65, 114.5), pe: Position(pe, -65, 99.85), hce: Position(hce, 65, 6.6),
+           hpe: Position(hpe, 65, 8.2)}
+    g = ind.bot_figures(open_fills, pos, {ce: 120.0, pe: 90.0}, AT, 10.0)
+    assert g["unrealized"] == pytest.approx((114.5 - 120) * 65 + (99.85 - 90) * 65)
+    assert g["realized"] == pytest.approx(0) and g["brokerage"] == 40

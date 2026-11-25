@@ -46,22 +46,31 @@ class LiveBot(PaperBot):
         self.broker._quote = lambda inst: None  # set to the day's candles in _run_day
 
     def _indmoney(self, force: bool = False) -> dict | None:
-        """INDmoney's own figures (/funds + /portfolio/positions), read at most every 30 s. During the
-        session each fresh read is also logged, for the dashboard's intraday chart."""
+        """Today's P&L from the bot's own orders only (live_trader/figures.bot_figures): their fill prices as
+        INDmoney reports them, open legs at INDmoney's live prices. Trades made outside the bot on the same
+        account are not counted. Refreshed at most every 30 s; during the session each refresh is also
+        logged, for the dashboard's intraday chart."""
         now = ist_now()
         if not force and self._ind_at and now - self._ind_at < INDMONEY_EVERY:
             return self._ind
         self._ind_at = now  # also after a failure: don't retry on every poll
-        try:
-            b = getattr(self, "broker", None)
-            today = [f for f in (b.fills() if b else []) if f.ts.date() == now.date()]
-            orders = len({f.order_id for f in today if not f.tag.startswith("expiry-settlement")})
-            self._ind = ind.figures(self.client.funds() or {}, self.client.positions(), now, orders=orders,
-                                    brokerage_per_order=self.costs.brokerage_per_order,
-                                    own_charges=sum(f.charges for f in today))
-        except Exception as e:  # informational only: never let it disturb trading
-            log.warning("could not read INDmoney's funds/positions: %s", e)
+        b = getattr(self, "broker", None)
+        if b is None:
             return self._ind
+        try:
+            positions = b.positions()
+            codes = {b.codes[i.symbol]: i for i in positions if i.symbol in getattr(b, "codes", {})}
+            prices = {codes[c]: p for c, p in self.client.ltp(list(codes)).items()} if codes else {}
+        except Exception as e:  # open legs are then valued at their average price until the next read
+            log.warning("could not read live prices for the P&L: %s", e)
+            prices = {}
+        try:
+            funds = self.client.funds() or {}
+        except Exception as e:  # only the available balance comes from /funds
+            log.debug("could not read INDmoney's funds: %s", e)
+            funds = {}
+        today = [f for f in b.fills() if f.ts.date() == now.date()]
+        self._ind = ind.bot_figures(today, positions, prices, now, self.costs.brokerage_per_order, funds)
         if now.weekday() < 5 and paper.SESSION_START <= now.time() <= paper.SESSION_END:
             f = self._ind
             ind.append(self.log_dir, ind.INTRADAY, {"ts": now.isoformat(timespec="seconds"), "net": round(f["net"], 2),

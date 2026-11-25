@@ -68,6 +68,59 @@ def figures(funds: dict, positions: list[dict], at: datetime, orders: int = 0, b
     }
 
 
+def contract_name(inst) -> str:
+    """Instrument -> 'NIFTY 25050 CE 17 Nov' (the same form as position_name)."""
+    if inst.option_type is None:
+        return inst.symbol
+    return f"{inst.underlying} {inst.strike:g} {inst.option_type.value} {inst.expiry:%d %b}"
+
+
+def bot_figures(fills: list, positions: dict, prices: dict, at: datetime, brokerage_per_order: float,
+                funds: dict | None = None) -> dict:
+    """Today's P&L from the bot's OWN orders only (trades you make yourself on the account are left out).
+
+    fills: today's fills of the bot's orders, at the prices INDmoney reports for them (order book).
+    positions: the bot's open legs {Instrument: Position}; prices: {Instrument: live price} for them (a leg
+    without one is valued at its average price). Brokerage is `brokerage_per_order` per order the bot placed;
+    the other charges are the cost model's (INDmoney reports no per-order charges). `funds` (/funds) is used
+    only for the available balance. Same keys as figures(), so the dashboard and Telegram read either."""
+    cash, per = 0.0, {}
+    for f in fills:
+        sign = 1 if f.side.value == "SELL" else -1
+        cash += sign * f.quantity * f.price
+        p = per.setdefault(f.instrument, {"buy_qty": 0, "buy_val": 0.0, "sell_qty": 0, "sell_val": 0.0})
+        side = "sell" if sign > 0 else "buy"
+        p[f"{side}_qty"] += f.quantity
+        p[f"{side}_val"] += f.quantity * f.price
+    unrealized = open_value = 0.0
+    for inst, pos in positions.items():
+        price = prices.get(inst, pos.avg_price)
+        open_value += pos.quantity * price
+        unrealized += pos.quantity * (price - pos.avg_price)
+    gross = cash + open_value
+    orders = len({f.order_id for f in fills if not f.tag.startswith("expiry-settlement")})
+    brokerage = orders * brokerage_per_order
+    charges = max(sum(f.charges for f in fills) - brokerage, 0.0)
+    rows = []
+    for inst, p in per.items():
+        buy_avg = p["buy_val"] / p["buy_qty"] if p["buy_qty"] else 0.0
+        sell_avg = p["sell_val"] / p["sell_qty"] if p["sell_qty"] else 0.0
+        pos = positions.get(inst)
+        rows.append({"contract": contract_name(inst), "qty": pos.quantity if pos else 0,
+                     "avg_price": pos.avg_price if pos else 0.0, "buy_qty": p["buy_qty"], "buy_avg": buy_avg,
+                     "sell_qty": p["sell_qty"], "sell_avg": sell_avg,
+                     "realized": min(p["buy_qty"], p["sell_qty"]) * (sell_avg - buy_avg)})
+    avl = (funds or {}).get("detailed_avl_balance") or {}
+    return {
+        "at": at.isoformat(timespec="seconds"), "source": "bot orders",
+        "available": _f(avl.get("option_sell")) if avl else _f((funds or {}).get("withdrawal_balance")),
+        "realized": gross - unrealized, "unrealized": unrealized, "brokerage": brokerage, "charges": charges,
+        "charges_estimated": True, "orders": orders,
+        "net": gross - brokerage - charges,
+        "positions": rows,
+    }
+
+
 def append(log_dir: Path, name: str, row: dict) -> None:
     path = log_dir / name
     path.parent.mkdir(parents=True, exist_ok=True)

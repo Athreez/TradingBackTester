@@ -298,7 +298,7 @@ def dashboard() -> None:
     before = daily[daily["date"].dt.date < today] if not daily.empty else daily
     start_equity = float(before["equity"].iloc[-1]) if len(before) else snap["initial_capital"]
     traded = daily[daily["fills"] > 0] if not daily.empty else daily
-    fig = snap.get("indmoney") if LIVE else None  # live: INDmoney's own figures (live_trader/figures.py)
+    fig = snap.get("indmoney") if LIVE else None  # live: the bot's own trades at INDmoney prices (live_trader/figures.py)
     ind_daily = read_csv("indmoney_daily.csv", dates=("date",)) if LIVE else pd.DataFrame()
     if not ind_daily.empty:
         ind_daily = ind_daily.drop_duplicates("date", keep="last").sort_values("date")
@@ -310,15 +310,15 @@ def dashboard() -> None:
         ind_traded = ind_daily[ind_daily["traded"] > 0] if not ind_daily.empty else ind_daily
         start = float(snap.get("start_capital") or snap["initial_capital"])
         a1.metric("Capital", inr(start + (ind_daily["net"].sum() if not ind_daily.empty else 0.0)),
-                  help=f"{inr(start)} start (CAPITAL in .env) plus INDmoney's net P&L of each closed day. "
+                  help=f"{inr(start)} start (CAPITAL in .env) plus the net P&L of the bot's trades on each closed day. "
                        "Updated once a day, after the close; not INDmoney's margin figure.")
-        a2.metric("Total P&L", inr(total, signed=True), help="INDmoney: sum of each day's net P&L since the live bot started")
+        a2.metric("Total P&L", inr(total, signed=True), help="Sum of each day's net P&L of the bot's trades since the live bot started")
         a3.metric("Today's P&L", inr(fig["net"], signed=True) if fig else "–",
-                  help=(f"INDmoney: realized {inr(fig['realized'], True)} + unrealized {inr(fig['unrealized'], True)} "
+                  help=(f"Bot's trades at INDmoney prices: realized {inr(fig['realized'], True)} + unrealized {inr(fig['unrealized'], True)} "
                         f"− brokerage {inr(fig['brokerage'])} − charges {inr(fig['charges'])}") if fig else None)
         a4.metric("Days traded / won", f"{len(ind_traded)} / {int((ind_traded['net'] > 0).sum())}" if len(ind_traded) else "0 / 0")
-        st.caption(f"All figures from INDmoney, as of {fig['at'][11:19]}" if fig else
-                   "INDmoney's figures appear once the live bot has read them (every 30 s while running).")
+        st.caption(f"P&L of the bot's own orders only, at INDmoney's fill and live prices (trades you make yourself are not counted), as of {fig['at'][11:19]}" if fig else
+                   "Today's figures appear once the live bot is running (refreshed every 30 s).")
     else:
         a1.metric("Equity", inr(snap["equity"]))
         a2.metric("Total P&L", inr(snap["equity"] - snap["initial_capital"], signed=True),
@@ -347,9 +347,9 @@ def dashboard() -> None:
             if open_ind:
                 st.dataframe(pd.DataFrame(open_ind)[["contract", "qty", "avg_price"]].rename(columns={
                     "contract": "Contract", "qty": "Qty (− = short)", "avg_price": "Avg price"}), hide_index=True, width="stretch")
-                st.caption(f"Unrealized P&L (INDmoney): {inr(fig['unrealized'], signed=True)}")
+                st.caption(f"Unrealized P&L (INDmoney live prices): {inr(fig['unrealized'], signed=True)}")
             else:
-                st.caption("No open positions on INDmoney.")
+                st.caption("The bot has no open positions.")
         elif snap["positions"]:
             pos = pd.DataFrame(snap["positions"]).rename(columns={
                 "symbol": "Contract", "qty": "Qty (− = short)", "avg_price": "Entry", "ltp": "Last", "unrealized": "Unrealized P&L"})
@@ -379,9 +379,9 @@ def dashboard() -> None:
                                     .rename(columns={"contract": "Contract", "buy_qty": "Bought", "buy_avg": "Buy avg",
                                                      "sell_qty": "Sold", "sell_avg": "Sell avg", "realized": "Realized P&L"}),
                                     ["Realized P&L"]), hide_index=True, width="stretch")
-            st.caption(f"INDmoney realized P&L, before brokerage {inr(fig['brokerage'])} and charges {inr(fig['charges'])}.")
+            st.caption(f"Realized P&L at INDmoney's fill prices, before brokerage {inr(fig['brokerage'])} and charges {inr(fig['charges'])}.")
         else:
-            st.caption("No closed positions today on INDmoney.")
+            st.caption("No closed positions today.")
     elif not closed.empty:
         st.dataframe(with_total(closed, ["Realized P&L", "Charges", "Net P&L"]), hide_index=True, width="stretch")
     else:
@@ -401,7 +401,7 @@ def dashboard() -> None:
         ind_intraday = read_csv("indmoney_intraday.csv")
         ind_intraday = ind_intraday[ind_intraday["ts"].dt.date == today] if not ind_intraday.empty else ind_intraday
         if not ind_intraday.empty:
-            st.markdown("**P&L today (INDmoney, every 30 s)**")
+            st.markdown("**P&L today (bot's trades, every 30 s)**")
             st.altair_chart(line_chart(ind_intraday, "ts", "net", "Time (IST)", "%H:%M", c,
                                        y_title="Today's P&L (₹)", label="P&L", zero_line=True), width="stretch")
     elif not equity.empty:
@@ -416,25 +416,25 @@ def dashboard() -> None:
     st.subheader("History")
     if LIVE:
         if ind_daily.empty:
-            st.caption("No completed live sessions yet. INDmoney's figures are recorded at each day's close.")
+            st.caption("No completed live sessions yet. Each day's figures are recorded at the close.")
         else:
             d = ind_daily.assign(charges=ind_daily["brokerage"] + ind_daily["charges"],
                                  capital=float(snap.get("start_capital") or snap["initial_capital"]) + ind_daily["net"].cumsum())
             dt = d[d["traded"] > 0]
             s1, s2, s3, s4 = st.columns(4)
-            s1.metric("Net (INDmoney)", inr(d["net"].sum(), signed=True))
-            s2.metric("Brokerage + charges (INDmoney)", inr(d["charges"].sum()))
+            s1.metric("Net (bot's trades)", inr(d["net"].sum(), signed=True))
+            s2.metric("Brokerage + charges", inr(d["charges"].sum()))
             s3.metric("Win rate (traded days)", f"{(dt['net'] > 0).mean():.0%}" if len(dt) else "–")
             s4.metric("Worst day", inr(d["net"].min(), signed=True))
             h_left, h_right = st.columns(2)
             with h_left:
-                st.markdown("**Daily P&L (INDmoney)**")
+                st.markdown("**Daily P&L (bot's trades)**")
                 st.altair_chart(pnl_bars(d, c), width="stretch")
             with h_right:
                 st.markdown("**Capital at each close**")
                 st.altair_chart(line_chart(d, "date", "capital", "Day", "%d %b", c, y_title="Capital (₹)",
                                            label="Capital"), width="stretch")
-            with st.expander("Daily table (INDmoney)"):
+            with st.expander("Daily table (bot's trades)"):
                 st.dataframe(d.assign(date=d["date"].dt.strftime("%a %d %b %Y"))[
                     ["date", "traded", "realized", "unrealized", "brokerage", "charges", "net", "capital"]].rename(columns={
                     "date": "Day", "traded": "Traded", "realized": "Realized", "unrealized": "Unrealized",
