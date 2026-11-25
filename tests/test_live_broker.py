@@ -146,6 +146,27 @@ def test_shorts_wait_for_the_hedges(setup):
     assert [f.tag for f in b.take_fills()] == ["hedge:CE"]
 
 
+def test_exit_buys_back_the_short_before_selling_the_hedge(setup):
+    b, fake, clock = setup
+    b.place_order(order(HEDGE, Side.BUY, tag="hedge:CE"))
+    b.place_order(order(INST, Side.SELL, tag="short:CE"))
+    b.send_pending()
+    tick(b, clock)  # hedge filled: the short goes out
+    tick(b, clock)
+    assert b.positions()[INST].quantity == -75 and b.positions()[HEDGE].quantity == 75
+    fake.fill_market = False
+    b.place_order(order(HEDGE, Side.SELL, tag="max-loss"))  # square-off order: hedge first in the book
+    b.place_order(order(INST, Side.BUY, tag="max-loss"))
+    b.send_pending()
+    assert [(x["security_id"], x["txn_type"]) for x in fake.sent()][-1:] == [("1", "BUY")]  # hedge held back
+    tick(b, clock)
+    assert len(fake.sent()) == 3  # the short's buy-back hasn't filled yet: hedge still waits
+    fake._trade("DRV-3", 120.0)
+    tick(b, clock)
+    assert [(x["security_id"], x["txn_type"]) for x in fake.sent()][-1:] == [("2", "SELL")]
+    assert INST not in b.positions()
+
+
 def test_failed_hedge_means_no_short(setup):
     b, fake, clock = setup
     fake.reject = {"2"}

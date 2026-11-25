@@ -235,8 +235,19 @@ class LiveBroker(SimBroker):
                 return any(self._opening[o.id] and o.side is Side.BUY and o.order_type not in STOPS
                            for o in self._pending.values() if o.id != order.id)
             return False
+        if order.side is Side.SELL and order.order_type not in STOPS and self._short_buyback_pending():
+            return True  # closing: hedges are sold only after the shorts are bought back (never a naked short)
         return any(s.cancel_requested and self._by_id[s.order_id].instrument == order.instrument
                    for s in self.working())
+
+    def _short_buyback_pending(self) -> bool:
+        """A market/limit order buying back an open short is still unfilled (queued or at INDmoney)."""
+        for o in self._pending.values():
+            if o.side is Side.BUY and o.order_type not in STOPS and not self._opening.get(o.id, False):
+                pos = self._positions.get(o.instrument)
+                if pos and pos.quantity < 0:
+                    return True
+        return False
 
     def _cap(self, order: Order) -> bool:
         """Closing orders: never more than is open (minus other working closing orders). False = dropped."""
