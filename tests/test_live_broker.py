@@ -340,6 +340,38 @@ def test_leg_you_closed_by_hand_is_booked_and_its_stop_cancelled(setup):
     assert b.halted is None and any("You closed 75" in a for a in b.alerts)
 
 
+def test_hedge_you_sold_by_hand_is_booked_at_your_price_when_day_fields_are_null(setup):
+    """27 Nov: INDmoney's positions had day_* = null and only buy/sell qty + avg; the bot booked your sale of
+    the hedge at its entry price (22.25) instead of your 10.05."""
+    b, fake, clock = setup
+    fake.price = lambda sid: 22.25
+    b.place_order(order(HEDGE, Side.BUY, tag="hedge:CE"))
+    b.send_pending()
+    tick(b, clock)
+    real = fake.positions
+
+    def positions_like_indmoney():  # day_* null, buy/sell totals as qty + avg (as on 27 Nov)
+        out = []
+        for p in real():
+            bq, sq = float(p["day_buy_qty"]), float(p["day_sell_qty"])
+            out.append({"security_id": p["security_id"], "product": "INTRADAY", "net_qty": p["net_qty"],
+                        "buy_qty": bq, "buy_avg": float(p["day_buy_val"]) / bq if bq else 0,
+                        "sell_qty": sq, "sell_avg": float(p["day_sell_val"]) / sq if sq else 0,
+                        "day_buy_qty": None, "day_buy_val": None, "day_sell_qty": None, "day_sell_val": None})
+        return out
+
+    fake.positions = positions_like_indmoney
+    fake._n += 1
+    fake.rows[f"DRV-{fake._n}"] = {"id": f"DRV-{fake._n}", "status": "SUCCESS", "traded_qty": 75, "traded_price": "10.05",
+                                   "requested_qty": 75, "remarks": None, "txn_type": "SELL", "security_id": "2",
+                                   "extra_info": ""}
+    tick(b, clock, 31)
+    tick(b, clock, 31)
+    f = b.fills()[-1]
+    assert f.tag == "manual:CE" and f.side is Side.SELL and f.price == pytest.approx(10.05)
+    assert b.positions() == {}
+
+
 def test_part_closed_by_hand_resizes_the_stop(setup):
     b, fake, clock = setup
     b.place_order(order(INST, Side.SELL, qty=75, tag="short:CE"))

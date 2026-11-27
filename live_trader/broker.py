@@ -506,8 +506,11 @@ class LiveBroker(SimBroker):
                 continue  # positions you hold yourself (MARGIN / CNC) are not the bot's
             sid = _sid(r.get("security_id"))
             theirs[sid] = int(_num(r.get("net_qty")) or 0)
-            avg[sid] = {Side.BUY: _avg(r, "day_buy"), Side.SELL: _avg(r, "day_sell")}
+            avg[sid] = {Side.BUY: _side_total(r, "buy"), Side.SELL: _side_total(r, "sell")}
         insts = {self._sid(i): i for i in self._positions}
+        for sid, sides in avg.items():  # INDmoney's day totals minus what the bot already booked = the new trade
+            inst = insts.get(sid)
+            avg[sid] = {side: self._unbooked_price(inst, side, tot) for side, tot in sides.items()}
         ours = {self._sid(i): p.quantity for i, p in self.positions().items()}
         diffs = {sid for sid in set(ours) | set(theirs) if ours.get(sid, 0) != theirs.get(sid, 0)}
         for sid in list(self._mismatch):
@@ -554,6 +557,19 @@ class LiveBroker(SimBroker):
                 if (startup or seen + 1 >= self.mismatch_checks) and not self.halted:
                     self.halted = f"positions differ from INDmoney (security {sid}: bot {mine}, INDmoney {now_qty})"
                     self._alert(f"{self.halted}. No new entries. Check the INDmoney app; close by hand if needed.")
+
+    def _unbooked_price(self, inst: Instrument | None, side: Side, total: tuple[float, float] | None) -> float | None:
+        """Average price of the part of INDmoney's day total (qty, value) on `side` the bot hasn't booked yet,
+        e.g. your own sell of a hedge: INDmoney's sell total less the bot's own sells of it today."""
+        if not total:
+            return None
+        qty, val = total
+        if inst is not None:
+            day = self.day or self.now().date()
+            for f in self.fills():
+                if f.instrument == inst and f.side is side and f.ts.date() == day:
+                    qty, val = qty - f.quantity, val - f.quantity * f.price
+        return val / qty if qty > 0 and val > 0 else None
 
     @staticmethod
     def _untriggered(s: Sent) -> bool:
@@ -611,6 +627,11 @@ def _sid(value) -> str:
     return str(int(n)) if n is not None else str(value or "")
 
 
-def _avg(row: dict, prefix: str) -> float | None:
-    qty, val = _num(row.get(f"{prefix}_qty")), _num(row.get(f"{prefix}_val"))
-    return val / qty if qty and val else None
+def _side_total(row: dict, side: str) -> tuple[float, float] | None:
+    """(qty, value) INDmoney reports traded today on one side ("buy" / "sell") of a position row:
+    day_<side>_qty / day_<side>_val, or <side>_qty x <side>_avg (INDmoney often leaves the day_ fields null)."""
+    qty, val = _num(row.get(f"day_{side}_qty")), _num(row.get(f"day_{side}_val"))
+    if qty and val:
+        return qty, val
+    qty, price = _num(row.get(f"{side}_qty")), _num(row.get(f"{side}_avg"))
+    return (qty, qty * price) if qty and price else None
