@@ -13,7 +13,7 @@ DAY = "2025-09-08"  # Monday -> NIFTY
 EXPIRY = date(2025, 9, 9)
 # Fixed 50% SL-M, +/-400 hedges, no VIX gating or hedge liquidity check, so these tests don't depend on config.yaml defaults.
 BASE = {"vix_regimes": [], "stop_loss_pct": 50, "skip_expiry_day": False, "vix_min": None, "vix_max": None,
-        "vix_unavailable_stop_loss_pct": None, "max_loss_rupees": None,
+        "vix_unavailable_stop_loss_pct": None, "max_loss_rupees": None, "sell_other_hedge_on_sl": False,
         "hedge_liquidity": {"min_lots": 0}, "stop_order": {"type": "market"},
         "schedule": {"NIFTY": {"hedge_distance": 400, "lots": 1}, "SENSEX": {"hedge_distance": 1300, "lots": 1}}}
 SYMS = {
@@ -100,6 +100,26 @@ def test_other_stop_moves_after_a_stop_loss(store, pct, pe_stopped):
     else:
         assert ("exit-time", "NIFTY25SEP0924000PE") in fills
     assert result.broker.positions() == {} and result.broker.open_orders() == []
+
+
+@pytest.mark.parametrize("capital, dropped", [(225000, True), (100000, False)])
+def test_sell_other_hedge_on_stop_loss(store, capital, dropped):
+    """CE stopped at 10:30: the PE hedge is sold too (PE short runs naked to 14:45) when a naked short's
+    estimated margin (24,010 x 75 x 9% = ~1.62 lakh) fits the capital; otherwise it is kept."""
+    result = run_backtest("vix_iron_fly", date(2025, 9, 8), date(2025, 9, 8), store=store,
+                          overrides={**BASE, "on_stop_loss": "exit_side", "sell_other_hedge_on_sl": True,
+                                     "naked_margin": {"capital": capital, "pct_of_notional": 9}})
+    fills = {(f.tag, f.instrument.symbol): f for f in result.fills}
+    at = lambda hm: datetime.fromisoformat(f"{DAY} {hm}")
+    assert fills[("hedge-exit:CE", "NIFTY25SEP0924400CE")].ts == at("10:31")
+    if dropped:
+        assert fills[("hedge-drop:PE", "NIFTY25SEP0923600PE")].ts == at("10:31")
+        assert ("exit-time", "NIFTY25SEP0923600PE") not in fills
+    else:
+        assert not any(t.startswith("hedge-drop") for t, _ in fills)
+        assert fills[("exit-time", "NIFTY25SEP0923600PE")].ts == at("14:45")
+    assert fills[("exit-time", "NIFTY25SEP0924000PE")].ts == at("14:45")
+    assert len(result.fills) == 8 and result.broker.positions() == {} and result.broker.open_orders() == []
 
 
 def test_exit_all_on_stop_loss(store):

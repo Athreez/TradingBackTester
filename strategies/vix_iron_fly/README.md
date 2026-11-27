@@ -126,3 +126,21 @@ overshoot. INDmoney data, 2 Apr 2025 - 9 Nov 2026, 09:22 entry:
 
 Stopping the trail at break-even (`trail_max_loss_to: 0`) did worse at every amount. 09:22 is the
 luckiest entry minute for the no-limit version, so the profit given up is likely smaller than shown.
+
+### Selling the other hedge after a stop (on)
+
+`sell_other_hedge_on_sl: true`: when one short is stopped, both hedges are sold, so the surviving short
+runs naked with its stop unchanged (and the max loss still on). Only if there is margin for a naked short.
+Backtests estimate it as 9% of spot x quantity (+2% on expiry day) against 2,25,000 + the day's P&L, about
+1.6-2 lakh a lot, so it never binds. Live, INDmoney decides: a rejected sell keeps the hedge (Telegram
+alert, no retry), and that side exits as usual.
+
+| | INDmoney (Apr 2025 - Nov 2026) | 5 years (Hugging Face) |
+|---|---|---|
+| hedge kept, max loss 2,000 | +1,09,948 (DD -16,077, worst -2,169) | +1,58,380 (DD -21,842, worst -2,169) |
+| **hedge sold, max loss 2,000** | **+1,13,181** (DD -15,160, worst -2,166) | **+1,80,121** (DD -19,300, worst -2,167) |
+| hedge sold, no max loss | +1,41,281 (DD -23,322, worst -7,573) | +1,86,556 (DD -36,578, worst -7,589) |
+| hedge kept, no max loss | +1,33,584 (DD -21,518, worst -5,876) | +1,64,302 (DD -29,297) |
+
+The other hedge was sold on 179 days (INDmoney) and 647 days (5 years). With the max loss on, it
+helps on both datasets and lowers the drawdown. Without the max loss, it adds profit but raises the worst day.

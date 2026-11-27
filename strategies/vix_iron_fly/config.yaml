@@ -24,7 +24,13 @@ params:
   exit_time: "14:45"
   entry_window_minutes: 5    # skip the day if no candle within 5 min of entry_time (special sessions)
   on_stop_loss: exit_side    # a stopped short exits with its own hedge; the other side keeps running
-  use_hedges: true           # false = naked short straddle: no wings bought (far more margin, unlimited risk)
+  # After one stop-loss also sell the other side's hedge: the surviving short runs naked (its stop unchanged),
+  # if the margin is there. Backtests estimate a naked short's margin as pct_of_notional of spot x qty
+  # (+ expiry_day_extra_pct on expiry day) against capital + the day's P&L; live, INDmoney decides and a
+  # rejected sell just keeps the hedge.
+  sell_other_hedge_on_sl: true
+  naked_margin: {capital: 225000, pct_of_notional: 9, expiry_day_extra_pct: 2}
+  use_hedges: true          # false = naked short straddle: no wings bought (far more margin, unlimited risk)
   other_stop_after_sl_pct: null  # e.g. 0: then move the other short's stop to its entry price (+10: 10% above)
   # Stop-losses as INDmoney GTT stop-limits: limit 5% above the trigger; a triggered stop still
   # unfilled after 1 minute (price ran past the limit) is replaced by a market buy. type: market = SL-M.

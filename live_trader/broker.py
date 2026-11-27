@@ -77,6 +77,7 @@ class Sent:
 
 class LiveBroker(SimBroker):
     TRANSIENT = ("_quote", "client", "codes", "notifier", "now")  # not pickled with the bot's state
+    checks_margin = True  # INDmoney rejects an order the account has no margin for (the strategy doesn't estimate)
 
     def __init__(self, client, codes: dict[str, str], costs: CostModel, initial_capital: float, log_dir: Path,
                  now: Callable[[], datetime] = datetime.now, max_lots: int = 1, max_entries: int = 4,
@@ -455,6 +456,10 @@ class LiveBroker(SimBroker):
             else:
                 msg += "; the bot won't send it again"
             self._alert(msg)
+            return
+        if status is OrderStatus.REJECTED and order.tag.startswith("hedge-drop"):
+            self._alert(f"{order.tag} {inst.symbol} rejected by INDmoney{f': {reason}' if reason else ''}; "
+                        "keeping that hedge (the short stays hedged and exits as usual)")
             return
         if s.resend or (status is OrderStatus.REJECTED and not s.opening):
             if s.attempt >= MAX_ATTEMPTS:

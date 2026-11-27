@@ -29,6 +29,7 @@ class FakeIndMoney:
         self.price = lambda sid: 100.0  # security id -> market price
         self.fill_market = True  # market orders trade at once
         self.reject = set()  # security ids whose orders FAIL
+        self.reject_sells = set()  # security ids whose next SELL FAILS (e.g. no margin for a naked short)
         self.raise_on_place = None  # exception for the next place call
         self.hide_triggered = False  # a fired GTT's order never shows in the order book (positions only)
         self.refuse_gtt = False
@@ -57,7 +58,9 @@ class FakeIndMoney:
                 raise e[0]
             raise e
         rid = self._row("DRV", body, "PENDING")
-        if body["security_id"] in self.reject:
+        once = body["txn_type"] == "SELL" and body["security_id"] in self.reject_sells
+        if body["security_id"] in self.reject or once:
+            self.reject_sells.discard(body["security_id"])
             self.rows[rid].update(status="FAILED", extra_info="Insufficient margin")
         elif self.fill_market:
             self._trade(rid, self.price(body["security_id"]))
@@ -402,7 +405,7 @@ def test_state_pickles_without_the_connection(setup, tmp_path):
 
 # ---- the strategy end to end, through LiveBot's sync step -------------------------------------------------
 
-def run_live_day(store, tmp_path, reject=()):
+def run_live_day(store, tmp_path, reject=(), reject_sells=(), **params):
     """A full session: strategy -> LiveBroker -> fake INDmoney, synced the way LiveBot syncs every poll."""
     data = HistoricalMarketData(store, "1minute")
     codes = {sym: f"NFO_{i}" for i, sym in enumerate(SYMS.values(), 100)}
@@ -410,12 +413,13 @@ def run_live_day(store, tmp_path, reject=()):
     clock = {"now": datetime.fromisoformat(f"{DAY} 09:15")}
     fake = FakeIndMoney()
     fake.reject = {codes[sym].split("_")[1] for sym in reject}
+    fake.reject_sells = {codes[sym].split("_")[1] for sym in reject_sells}
 
     fake.price = lambda sid: float(_candles(store, by_sid[sid]).loc[:data.now()].iloc[-1]["close"])
     broker = LiveBroker(fake, codes, CostModel(), 500_000, tmp_path, now=lambda: clock["now"])
     broker.start_day(date.fromisoformat(DAY))
     broker._quote = lambda inst: data.bar_at(inst, data.now())
-    strategy, _ = load_strategy("vix_iron_fly", {**BASE, "on_stop_loss": "exit_side"})
+    strategy, _ = load_strategy("vix_iron_fly", {**BASE, "on_stop_loss": "exit_side", **params})
     bot = LiveBot.__new__(LiveBot)
     bot.broker, bot.strategy, bot.notifier = broker, strategy, None
     bot._log_new_fills = lambda **kw: None
@@ -446,6 +450,28 @@ def test_iron_fly_day_through_the_live_broker(store, tmp_path):  # noqa: F811
     tags = [f.tag for f in broker.fills()]
     assert tags.count("sl:CE") == 1 and "hedge-exit:CE" in tags and tags.count("exit-time") == 2
     assert broker.positions() == {} and broker.working() == [] and not broker.alerts
+    assert {p["net_qty"] for p in fake.positions()} == {"0"}
+
+
+@pytest.mark.parametrize("no_margin", [False, True])
+def test_other_hedge_sold_after_a_stop_live(store, tmp_path, no_margin, caplog):  # noqa: F811
+    """sell_other_hedge_on_sl live: INDmoney decides on margin. Rejected -> the hedge stays, isn't retried,
+    and is closed with the rest at 14:45."""
+    hpe = SYMS[("PE", 23600)]
+    broker, fake, strategy, codes = run_live_day(store, tmp_path, reject_sells=[hpe] if no_margin else [],
+                                                 sell_other_hedge_on_sl=True,
+                                                 naked_margin={"capital": 0})  # ignored live
+    tags = [(f.tag, f.instrument.symbol) for f in broker.fills()]
+    sid = codes[hpe][4:]
+    hedge_sells = [b for b in fake.sent() if b["txn_type"] == "SELL" and b["security_id"] == sid]
+    if no_margin:
+        assert ("hedge-drop:PE", hpe) not in tags and ("exit-time", hpe) in tags
+        assert len(hedge_sells) == 2  # the rejected drop (once, no retries) + the 14:45 exit
+        assert "keeping that hedge" in caplog.text and "Could not" not in caplog.text
+    else:
+        assert ("hedge-drop:PE", hpe) in tags and ("exit-time", hpe) not in tags
+        assert len(hedge_sells) == 1 and "ALERT" not in caplog.text
+    assert broker.positions() == {} and broker.working() == []
     assert {p["net_qty"] for p in fake.positions()} == {"0"}
 
 

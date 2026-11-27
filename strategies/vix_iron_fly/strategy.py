@@ -62,6 +62,14 @@ class VixIronFly(Strategy):
         # exit_side only: once one short is stopped, move the other short's stop to this % above its
         # entry price (0 = breakeven; null = leave it where it is).
         self.other_stop_pct = params.get("other_stop_after_sl_pct")
+        # exit_side only: once one short is stopped, also sell the *other* side's hedge (the surviving short
+        # runs naked with its own stop) when the account has the margin for a naked short. Backtests estimate
+        # it with `naked_margin`; live, INDmoney decides: a rejected sell keeps the hedge, nothing is retried.
+        self.drop_other_hedge = bool(params.get("sell_other_hedge_on_sl", False))
+        nm = params.get("naked_margin") or {}
+        self.nm_capital = float(nm.get("capital", 225000))
+        self.nm_pct = float(nm.get("pct_of_notional", 9)) / 100
+        self.nm_expiry_extra = float(nm.get("expiry_day_extra_pct", 2)) / 100
         # false = naked short straddle (no protective wings): same entry, stops and exit, shorts only.
         self.use_hedges = bool(params.get("use_hedges", True))
         self.short_px: dict[str, float] = {}
@@ -307,10 +315,17 @@ class VixIronFly(Strategy):
                 ctx.square_off_all(tag="sl-exit")
                 self.state = "DONE"
             else:
-                if OptionType(side) in self.hedges:
+                other = "PE" if side == "CE" else "CE"
+                if self._hedge_held(ctx, side):
                     ctx.sell(self.hedges[OptionType(side)], self.lots, tag=f"hedge-exit:{side}")
+                if self.drop_other_hedge and self._hedge_held(ctx, other) and self._short_open(ctx, other):
+                    if self._naked_margin_ok(ctx, other, fill.ts):
+                        ctx.sell(self.hedges[OptionType(other)], self.lots, tag=f"hedge-drop:{other}")
+                        self.note += f"; {other} hedge sold, {other} short runs naked"
+                    else:
+                        self.note += f"; {other} hedge kept (not enough margin for a naked short)"
                 if self.other_stop_pct is not None:
-                    self._tighten_stop(ctx, "PE" if side == "CE" else "CE")
+                    self._tighten_stop(ctx, other)
 
     # ---- helpers --------------------------------------------------------
 
@@ -320,6 +335,35 @@ class VixIronFly(Strategy):
         else:
             trigger = _tick(trigger)
             ctx.stop_buy(inst, self.lots, trigger, tag=f"sl:{side}", limit=_tick(trigger * (1 + self.stop_buffer)))
+
+    def _hedge_held(self, ctx: Context, side: str) -> bool:
+        """That side's hedge is still bought and no sell of it is already working."""
+        inst = self.hedges.get(OptionType(side))
+        if inst is None:
+            return False
+        pos = ctx.broker.positions().get(inst)
+        return bool(pos and pos.quantity > 0) and not any(
+            o.instrument == inst and o.side is Side.SELL for o in ctx.broker.open_orders())
+
+    def _short_open(self, ctx: Context, side: str) -> bool:
+        return any(i.option_type is OptionType(side) and p.quantity < 0 and i not in self.hedges.values()
+                   for i, p in ctx.broker.positions().items())
+
+    def _naked_margin_ok(self, ctx: Context, side: str, ts: datetime) -> bool:
+        """Live: always try (INDmoney rejects the sell if the margin isn't there). Backtests: the naked short's
+        margin, `pct_of_notional` of spot x quantity (+ `expiry_day_extra_pct` on expiry day, NSE's extra ELM),
+        must fit in `capital` + today's P&L so far."""
+        if getattr(ctx.broker, "checks_margin", False):
+            return True
+        short = next(i for i, p in ctx.broker.positions().items()
+                     if i.option_type is OptionType(side) and p.quantity < 0 and i not in self.hedges.values())
+        spot = ctx.data.spot(self.today[0]) or short.strike
+        pct = self.nm_pct + (self.nm_expiry_extra if short.expiry == ts.date() else 0)
+        need = spot * abs(ctx.broker.positions()[short].quantity) * pct
+        have = self.nm_capital + self.day_pnl(ctx)
+        if need > have:
+            log.info("%s: naked %s needs ~%.0f margin, %.0f available: hedge kept", self._day, side, need, have)
+        return need <= have
 
     def _tighten_stop(self, ctx: Context, side: str) -> None:
         """Replace the other short's pending stop with one `other_stop_pct` above its entry price."""

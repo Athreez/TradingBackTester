@@ -128,7 +128,7 @@ class TradeNotifier:
             self._send("\n".join(l for l in lines if l))
         for f in exits:
             kind = f.tag.split(":")[0]
-            title = {"sl": "🔴 <b>STOP-LOSS</b>", "hedge-exit": "↩️ Hedge exit", "exit-time": "⏹ <b>EXIT 14:45</b>",
+            title = {"sl": "🔴 <b>STOP-LOSS</b>", "hedge-exit": "↩️ Hedge exit", "hedge-drop": "↩️ Other hedge sold (short now naked)", "exit-time": "⏹ <b>EXIT 14:45</b>",
                      "sl-exit": "🔴 Exit after stop-loss", "expiry-settlement": "📅 Expiry settlement",
                      "manual-exit": "🛑 <b>Closed via /exitnow</b>", "manual": "✋ <b>Closed by you</b>",
                      "entry-failed": "⚠️ Closed: entry failed", "max-loss": "🛑 <b>Max loss hit</b>"}.get(kind, f.tag)
