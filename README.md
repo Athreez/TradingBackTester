@@ -81,7 +81,12 @@ going to the chat that asked (`/help` lists them):
 `/status`, `/today`, `/pnl`, `/history 10`, `/live`, `/health`, `/log 20`, and
 the switches `/pause` / `/resume` (skip new entries), `/exitnow` (close
 everything, after a YES), `/mirror on|off` and `/mute` / `/unmute` (alerts always
-come through). Switches are kept in `paper_trader/state/controls.json`. A command sent more than 5
+come through). `/startTime` and `/endTime` change today's entry or exit time: the bot asks for the time
+(HH:MM, reply within 2 minutes, or `cancel`; `/startTime 10:05` in one message works too). Only for today, the
+config's times again from tomorrow. No effect once the bot has entered (`/startTime`) or its trade is closed
+(`/endTime`), on a no-entry day (no session, VIX band, `/pause`, expiry too far), or when the bot isn't running.
+Entry from 09:16 and before the exit; exit after the entry (if not entered yet), latest 15:15; both later than
+now. Switches are kept in `paper_trader/state/controls.json`. A command sent more than 5
 minutes before the bot (re)started is not acted on; the bot replies "Not done" so you can send it again. Only one
 program can read the bot's messages, so `notify chat-id` gets nothing while the
 bot is running.

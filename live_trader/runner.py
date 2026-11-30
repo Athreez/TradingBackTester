@@ -129,11 +129,11 @@ class LiveBot(PaperBot):
         if b.halted:
             nxt = f"no new entries today ({b.halted})"
         elif state == "OPEN" or b.positions():
-            nxt = f"managing the open legs, exit at {s.exit_time:%H:%M}"
+            nxt = f"managing the open legs, exit at {self._day_times()['exit']}"
         elif state == "DONE":
             nxt = "done for today"
         else:
-            nxt = f"entry at {s.entry_time:%H:%M} if VIX allows (not if that time has passed)"
+            nxt = f"entry at {self._day_times()['entry']} if VIX allows (not if that time has passed)"
         return (f"Checked INDmoney. Open legs: {legs}. Stop-losses: {stops}."
                 + (f" ⚠️ No stop-loss on: {', '.join(bare)}." if bare else "") + f" Next: {nxt}.")
 

@@ -18,7 +18,7 @@ import logging
 import threading
 import time
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 
 log = logging.getLogger("commands")
@@ -34,12 +34,17 @@ COMMANDS = [
     ("pause", "skip new entries until /resume (open trades keep their stops)"),
     ("resume", "allow entries again"),
     ("exitnow", "close every open position now (asks for YES first)"),
+    ("starttime", "change today's entry time (asks for the time next; only before today's entry)"),
+    ("endtime", "change today's exit time (asks for the time next; only until today's exit)"),
     ("mirror", "/mirror on or /mirror off: INDmoney live orders"),
     ("mute", "stop trade messages (alerts still come)"),
     ("unmute", "trade messages back on"),
     ("help", "this list"),
 ]
 CONFIRM_SECONDS = 60
+TIME_REPLY_SECONDS = 120  # /startTime, /endTime: the new time must come within this
+SNAPSHOT_STALE_SECONDS = 180  # older than this: the bot isn't running, so a time can't be checked or applied
+FIRST_ENTRY, LAST_EXIT = time(9, 16), time(15, 15)  # first completed candle; stay clear of the broker's auto square-off
 IST = timezone(timedelta(hours=5, minutes=30))
 STALE_UPDATE_SECONDS = 300  # commands older than this when the bot starts are ignored (no stale /exitnow)
 
@@ -55,7 +60,8 @@ class Controls:
     def __init__(self, path: Path):
         self.path = path
         self._lock = threading.Lock()
-        self._data = {"paused": False, "mirror": None, "muted": False}  # mirror None = as LIVE_ORDERS says
+        # mirror None = as LIVE_ORDERS says; time_overrides: {"entry"|"exit": {"day": iso date, "time": "HH:MM"}}
+        self._data = {"paused": False, "mirror": None, "muted": False, "time_overrides": {}}
         if path.exists():
             try:
                 self._data.update(json.loads(path.read_text()))
@@ -87,6 +93,7 @@ class CommandHandler:
     def __init__(self, controls: Controls, paths: Paths, now=datetime.now):
         self.controls, self.paths, self.now = controls, paths, now
         self._exit_asked: dict[str, datetime] = {}  # chat -> when it sent /exitnow (YES must come from that chat)
+        self._time_asked: dict[str, tuple[str, datetime]] = {}  # chat -> ("entry"|"exit", when it asked)
         self._chat = ""
 
     def handle(self, text: str, chat: str | int = "", sent_at: datetime | None = None) -> str:
@@ -97,6 +104,11 @@ class CommandHandler:
         parts = text.strip().split()
         if not parts:
             return ""
+        if parts[0].upper() == "YES" and self._chat in self._exit_asked:
+            return self._confirm_exit()
+        asked = self._time_asked.pop(self._chat, None)
+        if asked and not parts[0].startswith("/"):  # the answer to /startTime or /endTime
+            return self._set_time(asked, text.strip())
         if parts[0].upper() == "YES":
             return self._confirm_exit()
         cmd = parts[0].lstrip("/").split("@")[0].lower()  # /status@MyBot in groups
@@ -314,6 +326,132 @@ class CommandHandler:
     def cmd_resume(self, _="") -> str:
         self.controls.set("paused", False)
         return "▶️ Entries allowed again (a day already skipped while paused stays skipped)."
+
+    # ---- /startTime, /endTime: today's entry / exit time --------------------
+
+    def cmd_starttime(self, arg="") -> str:
+        return self._ask_time("entry", arg)
+
+    def cmd_endtime(self, arg="") -> str:
+        return self._ask_time("exit", arg)
+
+    def _ask_time(self, kind: str, arg: str) -> str:
+        why = self._time_blocked(kind)
+        if why:
+            return f"No effect: {why}"
+        if arg:  # /startTime 10:05 in one message works too
+            return self._set_time((kind, self._sent_at), arg)
+        t = self._times()
+        lo, hi = self._time_bounds(kind, t)
+        if lo > hi:
+            return f"No effect: it's too late today to move the {kind} (it would have to be after {lo:%H:%M})."
+        self._time_asked[self._chat] = (kind, self._sent_at)
+        return (f"🕘 Today's {kind} time is {t.get(kind)}"
+                + (f" (changed today; default {t.get('default_' + kind)})" if t.get(f"{kind}_changed") else "")
+                + f". Send the new {kind} time for today as HH:MM, between {lo:%H:%M} and {hi:%H:%M}, within "
+                f"{TIME_REPLY_SECONDS // 60} min. Send <b>cancel</b> to keep it.")
+
+    def _times(self) -> dict:
+        """Today's entry / exit times: the bot's last snapshot, with changes made here since then on top (the
+        snapshot catches up on the bot's next pass, a few seconds later)."""
+        t = dict(self._snap().get("times") or {})
+        today = self.now().date().isoformat()
+        for kind, v in (self.controls.get("time_overrides") or {}).items():
+            if isinstance(v, dict) and v.get("day") == today:
+                t[kind], t[f"{kind}_changed"] = v["time"], True
+        return t
+
+    def _time_blocked(self, kind: str) -> str | None:
+        """Why today's entry / exit time can't be changed now (None = it can)."""
+        s, today = self._snap(), self.now().date()
+        if not s or not s.get("updated_at"):
+            return "the bot isn't running (no status yet). Start it first."
+        age = (self.now() - datetime.fromisoformat(s["updated_at"])).total_seconds()
+        if age > SNAPSHOT_STALE_SECONDS:
+            return f"the bot isn't running (last update {self._age(s['updated_at'])}). Start it first."
+        if not s.get("times"):
+            return "the running bot is an older version without this command. Restart it first."
+        phase = s.get("phase") or ""
+        if phase.startswith("idle until next session"):
+            nxt = phase.rsplit(" ", 1)[-1]
+            if s.get("day") == today.isoformat():
+                return "today's session is over."
+            if nxt != today.isoformat():
+                return f"there is no session today (next: {nxt})."
+        if s.get("day") != today.isoformat():
+            return None  # before today's first candle: nothing has happened yet today
+        state, note = s.get("state"), s.get("note") or ""
+        entered = state == "OPEN" or (state == "DONE" and note.startswith("entered"))
+        if kind == "entry" and entered:
+            return f"the bot already entered today ({html.escape(note)})."
+        if kind == "exit" and state == "DONE":
+            return (f"today's trade is already closed ({html.escape(note)})." if entered
+                    else f"no entry today ({html.escape(note)}).")
+        if state == "DONE":
+            return f"no entry today ({html.escape(note)})."
+        if not entered:  # days known in advance to have no entry
+            if not s.get("underlying"):
+                return "no entry today (no expiry to trade)."
+            plan = s.get("plan") or {}
+            if plan.get("max_dte") is not None and plan.get("dte", 0) > plan["max_dte"]:
+                return f"no entry today (expiry {plan['dte']} days away, max {plan['max_dte']})."
+            if self.controls.get("paused"):
+                return "entries are paused today (/resume first, then set the time)."
+        return None
+
+    def _time_bounds(self, kind: str, t: dict) -> tuple[time, time]:
+        """The earliest and latest time allowed now: later than the current minute, entry before the exit,
+        exit after the entry (if not entered yet), never before the first candle or after LAST_EXIT."""
+        now = self.now()
+        nxt = (now.replace(second=0, microsecond=0) + timedelta(minutes=1)).time()
+        if kind == "entry":
+            exit_at = time.fromisoformat(t["exit"]) if t.get("exit") else LAST_EXIT
+            hi = (datetime.combine(now.date(), exit_at) - timedelta(minutes=1)).time()
+            return max(FIRST_ENTRY, nxt), hi
+        lo = max(FIRST_ENTRY, nxt)
+        s = self._snap()
+        if s.get("state") != "OPEN" and t.get("entry"):  # not entered yet: the exit must come after the entry
+            after_entry = (datetime.combine(now.date(), time.fromisoformat(t["entry"])) + timedelta(minutes=1)).time()
+            lo = max(lo, after_entry)
+        return lo, LAST_EXIT
+
+    @staticmethod
+    def _parse_time(text: str) -> time | None:
+        """10:05, 9:40, 09.40, 0940 or 940 -> time; anything else -> None."""
+        raw = text.strip().lower().replace(".", ":")
+        if ":" not in raw and raw.isdigit() and len(raw) in (3, 4):
+            raw = f"{raw[:-2]}:{raw[-2:]}"
+        try:
+            h, m = (int(x) for x in raw.split(":"))
+            return time(h, m)
+        except ValueError:
+            return None
+
+    def _set_time(self, asked: tuple[str, datetime], text: str) -> str:
+        kind, when = asked
+        if text.lower() in ("cancel", "no", "stop"):
+            return f"Kept today's {kind} time."
+        if (self._sent_at - when).total_seconds() > TIME_REPLY_SECONDS:
+            return f"Too late: send /{'startTime' if kind == 'entry' else 'endTime'} again. Nothing changed."
+        why = self._time_blocked(kind)  # things may have moved on since the question
+        if why:
+            return f"No effect: {why}"
+        t = self._times()
+        new = self._parse_time(text)
+        lo, hi = self._time_bounds(kind, t)
+        if new is None or not lo <= new <= hi:
+            self._time_asked[self._chat] = asked  # let them try again within the same window
+            problem = "That isn't a time" if new is None else f"{new:%H:%M} is outside the allowed range"
+            return (f"{problem}. Send HH:MM between {lo:%H:%M} and {hi:%H:%M}, or <b>cancel</b>.")
+        old = t.get(kind)
+        overrides = dict(self.controls.get("time_overrides") or {})
+        overrides[kind] = {"day": self.now().date().isoformat(), "time": f"{new:%H:%M}"}
+        self.controls.set("time_overrides", overrides)
+        default = t.get(f"default_{kind}")
+        extra = (" The VIX check and the 5-minute entry window apply from the new time."
+                 if kind == "entry" else " Stop-losses and the max loss keep running until then.")
+        return (f"✅ Today's {kind} time: {new:%H:%M} (was {old}).{extra} "
+                f"Back to the default {default} from tomorrow.")
 
     def _nothing_to_close(self) -> bool:
         """No session running and nothing open: an exit would only make the bot skip the next day."""

@@ -149,6 +149,16 @@ class VixIronFly(Strategy):
                 return alt, f"{why}, used {k:.0f}{option_type.value}"
         return None, f"{why}, no liquid round strike"
 
+    def entry_at(self, day: date | None) -> time:
+        """Entry time on `day`: the config's, unless the bot set a one-day override (Telegram /startTime)."""
+        o = (getattr(self, "time_overrides", None) or {}).get("entry")
+        return o[1] if o and o[0] == day else self.entry_time
+
+    def exit_at(self, day: date | None) -> time:
+        """Exit time on `day`: the config's, unless the bot set a one-day override (Telegram /endTime)."""
+        o = (getattr(self, "time_overrides", None) or {}).get("exit")
+        return o[1] if o and o[0] == day else self.exit_time
+
     def _reset_day(self, ctx: Context, today: date) -> None:
         self._day = today
         self.state = "IDLE"  # IDLE -> OPEN -> DONE
@@ -170,21 +180,22 @@ class VixIronFly(Strategy):
         if self.today is None or self.state == "DONE":
             return
 
-        if self.state == "IDLE" and self.entry_time <= clock.time() < self.exit_time:
+        entry_time, exit_time = self.entry_at(self._day), self.exit_at(self._day)
+        if self.state == "IDLE" and entry_time <= clock.time() < exit_time:
             if getattr(self, "paused", False):  # set by the paper bot's Telegram /pause
                 self.state = "DONE"
                 self.note = "entry skipped: paused with /pause"
                 return
-            if clock - datetime.combine(clock.date(), self.entry_time) > self.entry_window:
+            if clock - datetime.combine(clock.date(), entry_time) > self.entry_window:
                 self.state = "DONE"  # session started late (e.g. Muhurat trading): no trade today
                 self.note = "session started after the entry window, no trade"
                 return
             self._enter(ctx)
-        elif self.state == "OPEN" and clock.time() < self.exit_time:
+        elif self.state == "OPEN" and clock.time() < exit_time:
             if self.max_loss is not None and self.check_max_loss(ctx, clock):
                 return
             self._chase_stops(ctx, clock)
-        elif self.state == "OPEN" and clock.time() >= self.exit_time:
+        elif self.state == "OPEN" and clock.time() >= exit_time:
             ctx.cancel_all()
             ctx.square_off_all(tag="exit-time")
             self.state = "DONE"

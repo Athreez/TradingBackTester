@@ -364,9 +364,31 @@ class PaperBot:
         override = self.controls.get("mirror")
         return override if override is not None else env("LIVE_ORDERS", "off") == "mirror"
 
+    def _time_overrides(self, today: date) -> dict[str, time]:
+        """Today's entry / exit times set from Telegram (/startTime, /endTime); other days' are ignored."""
+        out = {}
+        for kind, v in (self.controls.get("time_overrides") or {}).items():
+            try:
+                if v.get("day") == today.isoformat():
+                    out[kind] = time.fromisoformat(v["time"])
+            except (AttributeError, ValueError):
+                log.warning("ignoring unreadable %s time override: %r", kind, v)
+        return out
+
+    def _day_times(self, today: date | None = None) -> dict:
+        """Today's effective entry / exit times (config, or today's Telegram override) for the snapshot."""
+        today = today or ist_now().date()
+        s, o = self.strategy, self._time_overrides(today)
+        base = {"entry": getattr(s, "entry_time", None), "exit": getattr(s, "exit_time", None)}
+        return {**{k: (o.get(k) or base[k]).strftime("%H:%M") if (o.get(k) or base[k]) else None for k in base},
+                "default_entry": base["entry"].strftime("%H:%M") if base["entry"] else None,
+                "default_exit": base["exit"].strftime("%H:%M") if base["exit"] else None,
+                "entry_changed": "entry" in o, "exit_changed": "exit" in o}
+
     def _apply_controls(self, ctx: Context, feed: LiveFeed, today: date) -> None:
-        """Act on Telegram commands: /pause, /mirror, /exitnow (set from another thread)."""
+        """Act on Telegram commands: /pause, /mirror, /exitnow, /startTime, /endTime (set from another thread)."""
         self.strategy.paused = self.controls.get("paused")  # checked by the strategy at entry time
+        self.strategy.time_overrides = {k: (today, t) for k, t in self._time_overrides(today).items()}
         wanted = self._mirror_wanted()
         if wanted and self.mirror is None:
             self.mirror = self._make_mirror(feed, today)
@@ -404,6 +426,7 @@ class PaperBot:
         write_snapshot(self.snapshot_path, phase=phase, strategy_name=self.strategy_name, broker=self.broker,
                        strategy=self.strategy, data=data, day=self.day, last_bar=self.last_bar,
                        extra={"paused": self.controls.get("paused"), "mirror": mirror, "plan": self._plan(data),
+                              "times": self._day_times(),
                               **self._snapshot_extra()})
 
     def _plan(self, data: HistoricalMarketData | None) -> dict | None:
@@ -424,7 +447,7 @@ class PaperBot:
                 rule = f"trade, stop-loss {hit['stop_loss_pct']}%" if hit else "no trade (VIX in the no-trade band)"
             return {"underlying": underlying, "expiry": str(expiry), "dte": (expiry - self.day).days,
                     "vix": vix, "rule": rule, "max_dte": getattr(s, "max_dte", None),
-                    "entry_time": str(getattr(s, "entry_time", ""))[:5], "exit_time": str(getattr(s, "exit_time", ""))[:5]}
+                    "entry_time": self._day_times(self.day)["entry"], "exit_time": self._day_times(self.day)["exit"]}
         except Exception as e:  # the plan is informational only
             log.debug("plan unavailable: %s", e)
             return None
