@@ -16,7 +16,7 @@ import html
 import json
 import logging
 import threading
-import time
+import time as _time  # `time` below is datetime's (time of day)
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
@@ -509,14 +509,14 @@ class CommandBot:
         threading.Thread(target=self._run, name="telegram-commands", daemon=True).start()
 
     def _run(self) -> None:
-        started = time.time()
+        started = _time.time()
         while True:
             try:
                 updates = self.tg.call("getUpdates", {"timeout": 25, **({"offset": self.offset} if self.offset else {})},
                                        timeout=35)
             except Exception as e:
                 log.debug("getUpdates failed: %s", e)
-                time.sleep(10)
+                _time.sleep(10)
                 continue
             for u in updates or []:
                 self.offset = u["update_id"] + 1

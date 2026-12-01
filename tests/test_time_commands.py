@@ -142,6 +142,34 @@ def test_each_chat_answers_its_own_question(bot):
     assert "✅" in ask(h, "10:00", chat="1")
 
 
+def test_telegram_thread_reads_and_answers(bot):
+    """The polling loop itself must run (a name clash once broke it: nothing was answered)."""
+    from paper_trader.commands import CommandBot
+    h, *_ = bot
+    calls = {"n": 0}
+
+    class FakeTg:
+        sent = []
+
+        def allowed(self, chat):
+            return chat == "1"
+
+        def call(self, method, payload, timeout=15):
+            calls["n"] += 1
+            if calls["n"] > 1:
+                raise SystemExit  # stop the endless loop after one batch
+            return [{"update_id": 5, "message": {"chat": {"id": 1}, "text": "/help",
+                                                 "date": int(datetime.now().timestamp())}}]
+
+        def send(self, text, chat_id=None):
+            self.sent.append((chat_id, text))
+
+    tg = FakeTg()
+    with pytest.raises(SystemExit):
+        CommandBot(tg, h)._run()
+    assert tg.sent and tg.sent[0][0] == "1" and "/starttime" in tg.sent[0][1]
+
+
 def test_strategy_uses_the_override_only_on_its_day():
     from strategies.vix_iron_fly.strategy import VixIronFly
     import yaml
